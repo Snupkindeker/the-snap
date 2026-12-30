@@ -66,14 +66,14 @@ impl EguiOverlay for SnapApp {
         _default_gfx_backend: &mut egui_render_three_d::ThreeDBackend,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
-        // 1. Горячая клавиша: всегда показываем оверлей
+        // 1. Горячая клавиша: показываем оверлей
         if let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id() == self.toggle_hotkey_id {
                 self.visible = true;
             }
         }
 
-        // Скрытие по Esc
+        // Esc — скрыть
         if self.visible && egui_context.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.visible = false;
         }
@@ -84,85 +84,136 @@ impl EguiOverlay for SnapApp {
             return;
         }
 
-        // 2. Определяем размер монитора автоматически
-        let (monitor_width, monitor_height) =
-            glfw_backend
-                .glfw
-                .with_primary_monitor(|_, monitor| {
-                    monitor
-                        .and_then(|m| m.get_video_mode())
-                        .map(|mode| (mode.width as i32, mode.height as i32))
-                        .unwrap_or((1920, 1080))
-                });
+        // 2. Растягиваем окно на весь workarea (логические координаты, без панели задач)
+        let (wx, wy, ww, wh) = glfw_backend.glfw.with_primary_monitor(|_, m| {
+            m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080))
+        });
+        glfw_backend.window.set_pos(wx, wy);
+        glfw_backend.window.set_size(ww, wh);
 
-        // 3. Окно оверлея прижимаем к низу по центру
-        let overlay_width = 800;
-        let overlay_height = 400;
-        let x = (monitor_width - overlay_width) / 2;
-        let y = monitor_height - overlay_height;
-        glfw_backend.window.set_pos(x, y);
-        glfw_backend.window.set_size(overlay_width, overlay_height);
+        // 3. Координаты в egui
+        let screen = egui_context.screen_rect();
+        let w = screen.width();
+        let h = screen.height();
 
-        // 4. Рисуем лепестки
+        let center = egui::pos2(w / 2.0, h);
+
         let apps = &self.config.apps;
         let count = apps.len();
-        let mut any_petal_clicked = false;
 
-        if count > 0 {
-            let radius = 160.0;
-            // 120° — лепестки расходятся вверх веером, не уходя за нижнюю границу
-            let total_angle = std::f32::consts::PI * 2.0 / 3.0;
-            let angle_step = if count > 1 {
-                total_angle / (count - 1) as f32
-            } else {
+        // Геометрия цветка: радиус и максимальный угол разлёта
+        let radius = h * 0.55;
+        let max_angle = 75.0_f32.to_radians();
+
+        let mut petal_positions: Vec<egui::Pos2> = Vec::with_capacity(count);
+        for i in 0..count {
+            let angle = if count == 1 {
                 0.0
+            } else {
+                -max_angle + 2.0 * max_angle * (i as f32) / ((count - 1) as f32)
             };
-
-            for (i, app) in apps.iter().enumerate() {
-                let angle = if count == 1 {
-                    0.0
-                } else {
-                    -total_angle / 2.0 + i as f32 * angle_step
-                };
-                let offset_x = radius * angle.sin();
-                let offset_y = -radius * angle.cos();
-
-                let response = egui::Area::new(egui::Id::new(("petal", i)))
-                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(offset_x, offset_y))
-                    .show(egui_context, |ui| {
-                        let petal_size = egui::vec2(100.0, 100.0);
-                        let (rect, response) =
-                            ui.allocate_exact_size(petal_size, egui::Sense::click());
-
-                        let bg = if response.hovered() {
-                            egui::Color32::from_rgb(120, 120, 220)
-                        } else {
-                            egui::Color32::from_rgb(70, 70, 140)
-                        };
-
-                        let painter = ui.painter();
-                        painter.circle_filled(rect.center(), 48.0, bg);
-
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &app.name,
-                            egui::FontId::proportional(15.0),
-                            egui::Color32::WHITE,
-                        );
-
-                        response
-                    });
-
-                if response.inner.clicked() {
-                    self.launch_app(i);
-                    any_petal_clicked = true;
-                }
-            }
+            let px = center.x + radius * angle.sin();
+            let py = center.y - radius * angle.cos();
+            petal_positions.push(egui::pos2(px, py));
         }
 
-        // 5. Клик по лепестку или пустому месту окна — скрываем оверлей
-        if any_petal_clicked || egui_context.input(|i| i.pointer.any_click()) {
+        // 4. Ближайший к курсору лепесток (для подсветки)
+        let hover_pos = egui_context.input(|i| i.pointer.hover_pos());
+        let hovered_index: Option<usize> = hover_pos.and_then(|p| {
+            petal_positions
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    p.distance(**a)
+                        .partial_cmp(&p.distance(**b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+        });
+
+        // 5. Рисуем всё в полноэкранной Area
+        let mut click_pos: Option<egui::Pos2> = None;
+        let mut right_clicked = false;
+
+        egui::Area::new(egui::Id::new("snap_flower"))
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(egui_context, |ui| {
+                let (_rect, response) =
+                    ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+
+                let painter = ui.painter();
+
+                // Линии от центра к каждому лепестку
+                for (i, pp) in petal_positions.iter().enumerate() {
+                    let is_hovered = Some(i) == hovered_index;
+                    let color = if is_hovered {
+                        egui::Color32::from_rgba_unmultiplied(190, 190, 255, 220)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(150, 150, 220, 130)
+                    };
+                    let width = if is_hovered { 4.0 } else { 2.5 };
+                    painter.line_segment([center, *pp], egui::Stroke::new(width, color));
+                }
+
+                // Лепестки
+                for (i, app) in apps.iter().enumerate() {
+                    let pp = petal_positions[i];
+                    let is_hovered = Some(i) == hovered_index;
+
+                    let (fill, stroke_color, r) = if is_hovered {
+                        (
+                            egui::Color32::from_rgb(110, 110, 230),
+                            egui::Color32::from_rgb(210, 210, 255),
+                            60.0,
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(60, 60, 130),
+                            egui::Color32::from_rgb(100, 100, 180),
+                            54.0,
+                        )
+                    };
+
+                    painter.circle_filled(pp, r, fill);
+                    painter.circle_stroke(pp, r, egui::Stroke::new(2.0, stroke_color));
+
+                    painter.text(
+                        pp,
+                        egui::Align2::CENTER_CENTER,
+                        &app.name,
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+
+                // Маленькая точка в центре цветка
+                painter.circle_filled(center, 8.0, egui::Color32::from_rgb(100, 100, 180));
+
+                if response.clicked() {
+                    click_pos = response.interact_pointer_pos();
+                }
+                if response.secondary_clicked() {
+                    right_clicked = true;
+                }
+            });
+
+        // 6. Обработка клика: ближайший лепесток
+        if let Some(pos) = click_pos {
+            if !petal_positions.is_empty() {
+                let mut best_i = 0;
+                let mut best_d = f32::MAX;
+                for (i, pp) in petal_positions.iter().enumerate() {
+                    let d = pos.distance(*pp);
+                    if d < best_d {
+                        best_d = d;
+                        best_i = i;
+                    }
+                }
+                self.launch_app(best_i);
+            }
+            self.visible = false;
+        }
+        if right_clicked {
             self.visible = false;
         }
 
