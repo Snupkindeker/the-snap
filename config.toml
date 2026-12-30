@@ -1,11 +1,11 @@
 [[apps]]
-name = "Калькулятор"
-command = "calc.exe"
+name = "Explorer"
+command = "explorer.exe"
 
 [[apps]]
-name = "Блокнот"
+name = "Notepad"
 command = "notepad.exe"
 
 [[apps]]
-name = "Проводник"
-command = "explorer.exe"
+name = "Powershell"
+command = "powershell.exe"
