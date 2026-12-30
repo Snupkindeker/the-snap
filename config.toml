@@ -1,0 +1,11 @@
+[[apps]]
+name = "Калькулятор"
+command = "calc.exe"
+
+[[apps]]
+name = "Блокнот"
+command = "notepad.exe"
+
+[[apps]]
+name = "Терминал"
+command = "wt.exe"
