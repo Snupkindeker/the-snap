@@ -7,5 +7,5 @@ name = "Блокнот"
 command = "notepad.exe"
 
 [[apps]]
-name = "Терминал"
-command = "wt.exe"
+name = "Проводник"
+command = "explorer.exe"

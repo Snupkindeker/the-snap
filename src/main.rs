@@ -7,21 +7,18 @@ use global_hotkey::{
 };
 use serde::Deserialize;
 
-/// Описание одного "лепестка" — приложения или скрипта.
 #[derive(Deserialize, Clone)]
 struct AppEntry {
     name: String,
     command: String,
 }
 
-/// Конфигурация, читаемая из config.toml.
 #[derive(Deserialize, Default)]
 struct AppConfig {
     #[serde(default)]
     apps: Vec<AppEntry>,
 }
 
-/// Состояние нашего приложения-оверлея.
 struct SnapApp {
     config: AppConfig,
     visible: bool,
@@ -31,18 +28,14 @@ struct SnapApp {
 
 impl SnapApp {
     fn new() -> Self {
-        // Загружаем конфиг. Если файла нет — используем пустой список.
         let config: AppConfig = std::fs::read_to_string("config.toml")
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
 
-        // Создаём менеджер глобальных горячих клавиш.
-        let hotkey_manager = GlobalHotKeyManager::new().expect("Не удалось создать менеджер горячих клавиш");
-
-        // Регистрируем Alt + M (правый Alt в global-hotkey не различается,
-        // поэтому сработает любой Alt + M).
-        let toggle_hotkey = HotKey::new(Some(Modifiers::ALT), Code::KeyM);
+        let hotkey_manager =
+            GlobalHotKeyManager::new().expect("Не удалось создать менеджер горячих клавиш");
+        let toggle_hotkey = HotKey::new(Some(Modifiers::ALT), Code::KeyX);
         let toggle_hotkey_id = toggle_hotkey.id();
 
         hotkey_manager
@@ -57,11 +50,8 @@ impl SnapApp {
         }
     }
 
-    /// Запускает приложение из конфига по индексу.
     fn launch_app(&self, index: usize) {
         if let Some(app) = self.config.apps.get(index) {
-            // На Windows .exe можно запускать напрямую.
-            // Для скриптов (.bat, .sh) логику нужно будет расширить.
             if let Err(e) = Command::new(&app.command).spawn() {
                 eprintln!("Не удалось запустить {}: {}", app.name, e);
             }
@@ -76,42 +66,106 @@ impl EguiOverlay for SnapApp {
         _default_gfx_backend: &mut egui_render_three_d::ThreeDBackend,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
-        // Проверяем, не нажата ли наша горячая клавиша.
+        // 1. Горячая клавиша: всегда показываем оверлей
         if let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id() == self.toggle_hotkey_id {
-                self.visible = !self.visible;
+                self.visible = true;
             }
         }
 
-        // Если оверлей скрыт — не рисуем ничего и пропускаем ввод мыши.
+        // Скрытие по Esc
+        if self.visible && egui_context.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.visible = false;
+        }
+
         if !self.visible {
             glfw_backend.set_passthrough(true);
             egui_context.request_repaint();
             return;
         }
 
-        // Оверлей видим: рисуем панель с кнопками.
-        // Пока это не "цветок", а простая панель внизу экрана.
-        egui::Area::new(egui::Id::new("snap_panel"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
-            .show(egui_context, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(egui::Color32::from_rgba_premultiplied(20, 20, 30, 220))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (i, app) in self.config.apps.iter().enumerate() {
-                                let button = egui::Button::new(&app.name)
-                                    .fill(egui::Color32::from_rgb(60, 60, 90));
-                                if ui.add(button).clicked() {
-                                    self.launch_app(i);
-                                    self.visible = false; // скрываем оверлей после запуска
-                                }
-                            }
-                        });
-                    });
-            });
+        // 2. Определяем размер монитора автоматически
+        let (monitor_width, monitor_height) =
+            glfw_backend
+                .glfw
+                .with_primary_monitor(|_, monitor| {
+                    monitor
+                        .and_then(|m| m.get_video_mode())
+                        .map(|mode| (mode.width as i32, mode.height as i32))
+                        .unwrap_or((1920, 1080))
+                });
 
-        // Пока оверлей видим, ввод мыши не пропускаем.
+        // 3. Окно оверлея прижимаем к низу по центру
+        let overlay_width = 800;
+        let overlay_height = 400;
+        let x = (monitor_width - overlay_width) / 2;
+        let y = monitor_height - overlay_height;
+        glfw_backend.window.set_pos(x, y);
+        glfw_backend.window.set_size(overlay_width, overlay_height);
+
+        // 4. Рисуем лепестки
+        let apps = &self.config.apps;
+        let count = apps.len();
+        let mut any_petal_clicked = false;
+
+        if count > 0 {
+            let radius = 160.0;
+            // 120° — лепестки расходятся вверх веером, не уходя за нижнюю границу
+            let total_angle = std::f32::consts::PI * 2.0 / 3.0;
+            let angle_step = if count > 1 {
+                total_angle / (count - 1) as f32
+            } else {
+                0.0
+            };
+
+            for (i, app) in apps.iter().enumerate() {
+                let angle = if count == 1 {
+                    0.0
+                } else {
+                    -total_angle / 2.0 + i as f32 * angle_step
+                };
+                let offset_x = radius * angle.sin();
+                let offset_y = -radius * angle.cos();
+
+                let response = egui::Area::new(egui::Id::new(("petal", i)))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(offset_x, offset_y))
+                    .show(egui_context, |ui| {
+                        let petal_size = egui::vec2(100.0, 100.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(petal_size, egui::Sense::click());
+
+                        let bg = if response.hovered() {
+                            egui::Color32::from_rgb(120, 120, 220)
+                        } else {
+                            egui::Color32::from_rgb(70, 70, 140)
+                        };
+
+                        let painter = ui.painter();
+                        painter.circle_filled(rect.center(), 48.0, bg);
+
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &app.name,
+                            egui::FontId::proportional(15.0),
+                            egui::Color32::WHITE,
+                        );
+
+                        response
+                    });
+
+                if response.inner.clicked() {
+                    self.launch_app(i);
+                    any_petal_clicked = true;
+                }
+            }
+        }
+
+        // 5. Клик по лепестку или пустому месту окна — скрываем оверлей
+        if any_petal_clicked || egui_context.input(|i| i.pointer.any_click()) {
+            self.visible = false;
+        }
+
         glfw_backend.set_passthrough(false);
         egui_context.request_repaint();
     }
