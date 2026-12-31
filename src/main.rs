@@ -1,3 +1,8 @@
+#![windows_subsystem = "windows"]
+#[allow(dead_code)]
+mod icon;
+
+
 use std::ffi::c_void;
 use std::process::Command;
 use std::time::Duration;
@@ -302,38 +307,7 @@ fn apply_theme(ctx: &egui::Context, acc: egui::Color32) {
 }
 
 fn icon_rgba(size: u32, acc: egui::Color32) -> Vec<u8> {
-    let circle = [acc.r(), acc.g(), acc.b(), 255];
-    let n = lighten(acc, 0.45);
-    let needle = [n.r(), n.g(), n.b(), 255];
-    let c = lighten(acc, 0.75);
-    let core = [c.r(), c.g(), c.b(), 255];
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let ctr = size as f32 / 2.0;
-    let k = size as f32 / 32.0;
-    let needles = [-0.6_f32, 0.0, 0.6];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - ctr + 0.5;
-            let dy = y as f32 - ctr + 0.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * size + x) * 4) as usize;
-            if dist < 13.0 * k {
-                rgba[idx..idx + 4].copy_from_slice(&circle);
-            }
-            if dist > 3.0 * k && dist < 14.5 * k {
-                let ang = dx.atan2(-dy);
-                for na in needles {
-                    if (ang - na).abs() < 0.07 {
-                        rgba[idx..idx + 4].copy_from_slice(&needle);
-                    }
-                }
-            }
-            if dist < 3.0 * k {
-                rgba[idx..idx + 4].copy_from_slice(&core);
-            }
-        }
-    }
-    rgba
+    icon::icon_rgba(size, [acc.r(), acc.g(), acc.b()])
 }
 
 fn make_icon(acc: egui::Color32) -> tray_icon::Icon {
@@ -349,7 +323,11 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-const DEFAULT_ACCENT: egui::Color32 = egui::Color32::from_rgb(112, 100, 240);
+const DEFAULT_ACCENT: egui::Color32 = egui::Color32::from_rgb(
+    icon::DEFAULT_ACCENT[0],
+    icon::DEFAULT_ACCENT[1],
+    icon::DEFAULT_ACCENT[2],
+);
 
 fn parse_hex_color(input: &str) -> Option<egui::Color32> {
     let s = input.trim().trim_start_matches('#');

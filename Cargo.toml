@@ -2,6 +2,8 @@
 name = "the-snap"
 version = "0.1.0"
 edition = "2024"
+description = "Быстрый запуск программ по Alt+X"
+build = "build.rs"
 
 [dependencies]
 egui = "0.29"
@@ -15,7 +17,18 @@ tray-icon = "0.19"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+png = "0.17"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
