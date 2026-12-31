@@ -13,17 +13,17 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder,
 };
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
-    WM_NCLBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    CreateIcon, GetWindowLongPtrW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
+    SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -52,10 +52,22 @@ struct AppEntry {
     command: String,
 }
 
-#[derive(Deserialize, Serialize, Default)]
+fn default_anim_speed() -> f32 {
+    0.25
+}
+
+#[derive(Deserialize, Serialize)]
 struct AppConfig {
     #[serde(default)]
     apps: Vec<AppEntry>,
+    #[serde(default = "default_anim_speed")]
+    anim_speed: f32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self { apps: Vec::new(), anim_speed: default_anim_speed() }
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -89,12 +101,18 @@ struct SnapApp {
     _tray: TrayIcon,
     tray_settings_id: MenuId,
     tray_quit_id: MenuId,
+    autostart: bool,
 }
 
 // ---------- скрытое хранилище (реестр) ----------
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font_id, egui::Color32::WHITE).size().x)
 }
 
 fn registry_load() -> Option<AppConfig> {
@@ -182,6 +200,57 @@ fn registry_save(config: &AppConfig) -> bool {
     }
 }
 
+const RUN_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "TheSnap";
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let subkey = wide(RUN_PATH);
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, PWSTR::null(),
+            REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, None, &mut hkey, None,
+        ).is_err() {
+            return false;
+        }
+        let name = wide(RUN_VALUE);
+        let mut bytes: u32 = 0;
+        let ok = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, Some(&mut bytes)).is_ok()
+            && bytes > 0;
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+fn set_autostart(enable: bool) -> bool {
+    unsafe {
+        let subkey = wide(RUN_PATH);
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, PWSTR::null(),
+            REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, None, &mut hkey, None,
+        ).is_err() {
+            return false;
+        }
+        let name = wide(RUN_VALUE);
+        let status = if enable {
+            let Ok(exe) = std::env::current_exe() else {
+                let _ = RegCloseKey(hkey);
+                return false;
+            };
+            let cmd = format!("\"{}\"", exe.display());
+            let data = wide(&cmd);
+            let bytes: &[u8] =
+                std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+            RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes))
+        } else {
+            RegDeleteValueW(hkey, PCWSTR(name.as_ptr()))
+        };
+        let _ = RegCloseKey(hkey);
+        status.is_ok() || (!enable && status.0 == 2) // значения и так нет — тоже успех
+    }
+}
+
 fn load_config() -> AppConfig {
     if let Some(cfg) = registry_load() {
         return cfg;
@@ -209,6 +278,7 @@ fn load_config() -> AppConfig {
             AppEntry { name: "Notepad".into(), command: "notepad.exe".into() },
             AppEntry { name: "PowerShell".into(), command: "powershell.exe".into() },
         ],
+        ..Default::default()
     };
     let _ = registry_save(&cfg);
     cfg
@@ -235,10 +305,10 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
-fn make_icon() -> tray_icon::Icon {
-    let size = 32u32;
+fn icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let c = size as f32 / 2.0;
+    let k = size as f32 / 32.0;
     let needles = [-0.6_f32, 0.0, 0.6];
     for y in 0..size {
         for x in 0..size {
@@ -246,10 +316,10 @@ fn make_icon() -> tray_icon::Icon {
             let dy = y as f32 - c + 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = ((y * size + x) * 4) as usize;
-            if dist < 13.0 {
+            if dist < 13.0 * k {
                 rgba[idx..idx + 4].copy_from_slice(&[96, 86, 220, 255]);
             }
-            if dist > 3.0 && dist < 14.5 {
+            if dist > 3.0 * k && dist < 14.5 * k {
                 let ang = dx.atan2(-dy);
                 for na in needles {
                     if (ang - na).abs() < 0.07 {
@@ -257,12 +327,50 @@ fn make_icon() -> tray_icon::Icon {
                     }
                 }
             }
-            if dist < 3.0 {
+            if dist < 3.0 * k {
                 rgba[idx..idx + 4].copy_from_slice(&[255, 226, 168, 255]);
             }
         }
     }
-    tray_icon::Icon::from_rgba(rgba, size, size).expect("icon")
+    rgba
+}
+
+fn make_icon() -> tray_icon::Icon {
+    tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).expect("icon")
+}
+
+fn set_window_icon(hwnd_ptr: *mut c_void) {
+    unsafe {
+        let hwnd = HWND(hwnd_ptr);
+        // slot 0 = ICON_SMALL (заголовок/трей), slot 1 = ICON_BIG (панель задач/Alt+Tab)
+        for (size, slot) in [(32u32, 0usize), (64u32, 1usize)] {
+            let rgba = icon_rgba(size);
+            // Win32 ждёт BGRA
+            let bgra: Vec<u8> = rgba
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                .collect();
+            // монохромная AND-маска: нули => используется альфа-канал
+            let stride = ((size + 15) / 16) * 2;
+            let and_mask = vec![0u8; (stride * size) as usize];
+
+            match CreateIcon(
+                HINSTANCE::default(),
+                size as i32,
+                size as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            ) {
+                Ok(hicon) if !hicon.is_invalid() => {
+                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(slot), LPARAM(hicon.0 as isize));
+                    // DestroyIcon не вызываем: окно пользуется иконкой всё время жизни
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn with_alpha(c: egui::Color32, a: u8) -> egui::Color32 {
@@ -353,7 +461,12 @@ fn titlebar_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, kind: Titl
         } else {
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 32)
         };
-        painter.rect_filled(rect, 0.0, bg);
+        let rounding = if matches!(kind, TitleButton::Close) {
+            egui::Rounding { ne: 10.0, ..Default::default() }
+        } else {
+            egui::Rounding::ZERO
+        };
+        painter.rect_filled(rect, rounding, bg);
     }
     let stroke = egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(230, 230, 240));
     let c = rect.center();
@@ -383,6 +496,10 @@ fn titlebar_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, kind: Titl
 impl SnapApp {
     fn new() -> Self {
         let config = load_config();
+        let autostart = autostart_enabled();
+        if autostart {
+            let _ = set_autostart(true); // exe мог переехать — обновляем путь
+        }
         let hotkey_manager =
             GlobalHotKeyManager::new().expect("Не удалось создать менеджер горячих клавиш");
         let toggle_hotkey = HotKey::new(Some(Modifiers::ALT), Code::KeyX);
@@ -422,6 +539,7 @@ impl SnapApp {
             _tray: tray,
             tray_settings_id,
             tray_quit_id,
+            autostart,
         }
     }
 
@@ -480,6 +598,7 @@ impl SnapApp {
         set_borderless(ptr);
         set_window_topmost(ptr, false);
         set_taskbar_visible(ptr, true);
+        set_window_icon(ptr);
     }
 
     fn exit_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
@@ -507,6 +626,7 @@ impl EguiOverlay for SnapApp {
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
             set_taskbar_visible(ptr, false);
+            set_window_icon(ptr);
             apply_theme(egui_context);
             self.window_initialized = true;
         }
@@ -557,7 +677,9 @@ impl SnapApp {
     ) {
         // Линейный мастер-clock: фазы идут строго по очереди.
         let dt = egui_context.input(|i| i.stable_dt).clamp(0.0, 0.05);
-        self.anim = (self.anim + if self.visible { dt } else { -dt } / 0.55).clamp(0.0, 1.0);
+        let speed = self.config.anim_speed.clamp(0.05, 1.0);
+        let duration = 0.1375 / speed; // 0.55 * 0.25 — калибровка «25% = как было»
+        self.anim = (self.anim + if self.visible { dt } else { -dt } / duration).clamp(0.0, 1.0);
         let p = self.anim;
 
         if !self.visible && p <= 0.0 {
@@ -576,7 +698,7 @@ impl SnapApp {
         let screen = egui_context.screen_rect();
         let (w, h) = (screen.width(), screen.height());
         let center = egui::pos2(w * 0.5, h);
-        let time = egui_context.input(|i| i.time) as f32;
+        // let time = egui_context.input(|i| i.time) as f32;
 
         let apps = &self.config.apps;
         let count = apps.len();
@@ -741,7 +863,11 @@ impl SnapApp {
                     }
                     let pp = positions[i];
                     let is_active = effective == Some(i);
-                    let ht = egui_context.animate_bool_with_time(egui::Id::new("snap_hover").with(i), is_active, 0.12);
+                    let ht = egui_context.animate_bool_with_time(
+                        egui::Id::new("snap_hover").with(i),
+                        is_active,
+                        0.12 * (0.25 / speed),
+                    );
                     let r = (base_r + 7.0 * ht) * e.max(0.05);
                     let alpha = (255.0 * e) as u8;
                     let fill = with_alpha(lerp_color(COL_CIRCLE, COL_CIRCLE_HOVER, ht), alpha);
@@ -860,12 +986,17 @@ impl SnapApp {
         }
 
         glfw_backend.set_passthrough(false);
+        let corner = if self.settings_maximized { 0.0 } else { 10.0 };
         let mut close_requested = false;
 
         // Собственная шапка окна.
         egui::TopBottomPanel::top("settings_titlebar")
             .exact_height(34.0)
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 24, 36)))
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(24, 24, 36))
+                    .rounding(egui::Rounding { nw: corner, ne: corner, sw: 0.0, se: 0.0 }),
+            )
             .show(egui_context, |ui| {
                 let full_rect = ui.max_rect();
                 let btn_w = 42.0;
@@ -916,6 +1047,7 @@ impl SnapApp {
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(20, 20, 30))
+                    .rounding(egui::Rounding { nw: 0.0, ne: 0.0, sw: corner, se: corner })
                     .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
             )
             .show(egui_context, |ui| {
@@ -942,14 +1074,35 @@ impl SnapApp {
                     .color(egui::Color32::from_rgb(150, 150, 175))
                     .size(12.5),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            let mut to_remove: Option<usize> = None;
-            let mut to_move: Option<(usize, usize)> = None;
-            let mut to_launch: Option<usize> = None;
-            let mut any_changed = false;
+        let mut any_changed = false;
 
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // --- Общие настройки ---
+        if ui.checkbox(&mut self.autostart, "Запускать вместе с Windows").changed() {
+            if !set_autostart(self.autostart) {
+                self.autostart = !self.autostart; // не удалось записать — возвращаем галочку
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Скорость анимации:");
+            ui.spacing_mut().slider_width = 220.0;
+            let slider = egui::Slider::new(&mut self.config.anim_speed, 0.05..=1.0)
+                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32));
+            if ui.add(slider).on_hover_text("25% — скорость по умолчанию, 100% — максимум").changed() {
+                any_changed = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let mut to_remove: Option<usize> = None;
+        let mut to_move: Option<(usize, usize)> = None;
+        let mut to_launch: Option<usize> = None;
+
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 if self.config.apps.is_empty() {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
@@ -973,10 +1126,14 @@ impl SnapApp {
                         ui.end_row();
                         let len = self.config.apps.len();
                         for (i, app) in self.config.apps.iter_mut().enumerate() {
-                            if ui.add(egui::TextEdit::singleline(&mut app.name).desired_width(150.0).hint_text("Имя")).changed() {
+                            let name_shown = if app.name.is_empty() { "Имя" } else { app.name.as_str() };
+                            let cmd_shown = if app.command.is_empty() { "C:\\...\\app.exe или app.exe" } else { app.command.as_str() };
+                            let name_w = (text_width(ui, name_shown) + 24.0).clamp(110.0, 300.0);
+                            let cmd_w = (text_width(ui, cmd_shown) + 24.0).clamp(180.0, 560.0);
+                            if ui.add(egui::TextEdit::singleline(&mut app.name).desired_width(name_w).hint_text("Имя")).changed() {
                                 any_changed = true;
                             }
-                            if ui.add(egui::TextEdit::singleline(&mut app.command).desired_width(250.0).hint_text("C:\\...\\app.exe или app.exe")).changed() {
+                            if ui.add(egui::TextEdit::singleline(&mut app.command).desired_width(cmd_w).hint_text("C:\\...\\app.exe или app.exe")).changed() {
                                 any_changed = true;
                             }
                             let can_launch = !app.command.trim().is_empty();
@@ -1027,8 +1184,15 @@ impl SnapApp {
         // Тонкая рамка по периметру.
         let screen = egui_context.screen_rect();
         egui_context
-            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings_border")))
-            .rect_stroke(screen, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 78, 160)));
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("settings_border"),
+            ))
+            .rect_stroke(
+                screen.shrink(0.5),
+                corner,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 78, 160)),
+            );
 
         if close_requested {
             self.exit_settings(glfw_backend);
