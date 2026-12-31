@@ -17,21 +17,23 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuId, MenuItem},
     TrayIcon, TrayIconBuilder,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, DestroyIcon, GetWindowLongPtrW, HICON, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIcon, DestroyIcon, GetWindowLongPtrW, HICON, MessageBoxW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, MB_ICONINFORMATION, MB_OK, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -56,6 +58,10 @@ fn default_accent() -> String {
     "#7064F0".into()
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 #[derive(Deserialize, Serialize)]
 struct AppConfig {
     #[serde(default)]
@@ -64,11 +70,18 @@ struct AppConfig {
     anim_speed: f32,
     #[serde(default = "default_accent")]
     accent: String,
+    #[serde(default = "default_ui_scale")]
+    ui_scale: f32,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { apps: Vec::new(), anim_speed: default_anim_speed(), accent: default_accent() }
+        Self {
+            apps: Vec::new(),
+            anim_speed: default_anim_speed(),
+            accent: default_accent(),
+            ui_scale: default_ui_scale(),
+        }
     }
 }
 
@@ -97,7 +110,7 @@ struct SnapApp {
     settings_restore_rect: Option<(i32, i32, i32, i32)>,
     window_initialized: bool,
     saved_at: f64,
-    last_hotkey_at: f64,
+    last_hotkey_at: std::time::Instant,
     _hotkey_manager: GlobalHotKeyManager,
     toggle_hotkey_id: u32,
     _tray: TrayIcon,
@@ -106,7 +119,9 @@ struct SnapApp {
     autostart: bool,
     color_input: String,
     win_icons: Vec<HICON>,
-    window_hidden: bool,
+    last_rect: Option<(i32, i32, i32, i32)>,
+    last_passthrough: Option<bool>,
+    tray_toggle_id: MenuId,
 }
 
 // ---------- скрытое хранилище (реестр) ----------
@@ -478,15 +493,26 @@ impl SnapApp {
             GlobalHotKeyManager::new().expect("Не удалось создать менеджер горячих клавиш");
         let toggle_hotkey = HotKey::new(Some(Modifiers::ALT), Code::KeyX);
         let toggle_hotkey_id = toggle_hotkey.id();
-        hotkey_manager
-            .register(toggle_hotkey)
-            .expect("Не удалось зарегистрировать горячую клавишу");
+        if hotkey_manager.register(toggle_hotkey).is_err() {
+            unsafe {
+                MessageBoxW(
+                    HWND::default(),
+                    w!("The Snap уже запущен. Вторая копия не нужна: иконка живёт в трее, панель открывается по Alt+X."),
+                    w!("The Snap"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            std::process::exit(0);
+        }
 
         let menu = Menu::new();
         let settings_item = MenuItem::new("Открыть окно настроек", true, None);
         let quit_item = MenuItem::new("Выйти из the-snap", true, None);
         let tray_settings_id = settings_item.id().clone();
         let tray_quit_id = quit_item.id().clone();
+        let toggle_item = MenuItem::new("Показать/скрыть панель (Alt+X)", true, None);
+        let tray_toggle_id = toggle_item.id().clone();
+        let _ = menu.append(&toggle_item);
         let _ = menu.append(&settings_item);
         let _ = menu.append(&quit_item);
         let tray = TrayIconBuilder::new()
@@ -507,7 +533,7 @@ impl SnapApp {
             settings_restore_rect: None,
             window_initialized: false,
             saved_at: -100.0,
-            last_hotkey_at: -100.0,
+            last_hotkey_at: std::time::Instant::now(),
             _hotkey_manager: hotkey_manager,
             toggle_hotkey_id,
             _tray: tray,
@@ -516,7 +542,9 @@ impl SnapApp {
             autostart,
             color_input,
             win_icons: Vec::new(),
-            window_hidden: false,
+            last_rect: None,
+            last_passthrough: None,
+            tray_toggle_id,
         }
     }
 
@@ -536,8 +564,15 @@ impl SnapApp {
     }
 
     fn accent_color(&self) -> egui::Color32 {
-    parse_hex_color(&self.config.accent).unwrap_or(DEFAULT_ACCENT)
-}
+        parse_hex_color(&self.config.accent).unwrap_or(DEFAULT_ACCENT)
+    }
+
+    fn set_passthrough_cached(&mut self, gb: &mut egui_window_glfw_passthrough::GlfwBackend, on: bool) {
+        if self.last_passthrough != Some(on) {
+            gb.set_passthrough(on);
+            self.last_passthrough = Some(on);
+        }
+    }
 
     fn set_window_icon(&mut self, hwnd_ptr: *mut c_void, acc: egui::Color32) {
         unsafe {
@@ -595,8 +630,7 @@ impl SnapApp {
     }
 
     fn enter_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
-        glfw_backend.window.show();
-        self.window_hidden = false;
+        self.last_rect = None;
         if self.mode == Mode::Settings {
             unsafe {
                 let hwnd = HWND(glfw_backend.window.get_win32_window() as *mut c_void);
@@ -621,6 +655,7 @@ impl SnapApp {
     }
 
     fn exit_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
+        self.last_rect = None;
         self.mode = Mode::Flower;
         self.visible = false;
         self.anim = 0.0;
@@ -642,10 +677,6 @@ impl EguiOverlay for SnapApp {
         _default_gfx_backend: &mut egui_render_three_d::ThreeDBackend,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
-        let scale = glfw_backend.window.get_content_scale().0;
-        if scale.is_finite() && scale > 0.1 {
-            egui_context.set_pixels_per_point(scale.clamp(0.5, 4.0));
-        }
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
             set_taskbar_visible(ptr, false);
@@ -653,28 +684,53 @@ impl EguiOverlay for SnapApp {
             self.set_window_icon(ptr, acc);
             self.window_initialized = true;
         }
+
+        // Масштаб: системный DPI × пользовательский, квантованный против дрожания.
+        let raw_scale = glfw_backend.window.get_content_scale().0;
+        let sys_scale = if raw_scale.is_finite() && raw_scale > 0.1 {
+            (raw_scale * 4.0).round() / 4.0
+        } else {
+            1.0
+        };
+        let ppp = (sys_scale * self.config.ui_scale.clamp(0.5, 3.0)).clamp(0.5, 4.0);
+        if (egui_context.pixels_per_point() - ppp).abs() > 0.0001 {
+            egui_context.set_pixels_per_point(ppp);
+            self.last_rect = None;
+        }
         apply_theme(egui_context, self.accent_color());
 
+        // Трей: выход / настройки / показать-скрыть панель.
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.tray_quit_id {
                 std::process::exit(0);
             } else if event.id == self.tray_settings_id {
                 self.enter_settings(glfw_backend);
+            } else if event.id == self.tray_toggle_id {
+                trace("tray: toggle");
+                self.visible = !self.visible;
+                if self.visible {
+                    self.selected = None;
+                }
             }
         }
 
+        // Alt+X: реагируем только на Pressed (Released приходит следом и не должен.toggle).
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            trace(&format!("hotkey: id={} state={:?}", event.id(), event.state()));
             if event.id() == self.toggle_hotkey_id
                 && event.state() == HotKeyState::Pressed
                 && self.mode == Mode::Flower
             {
-                let now = egui_context.input(|i| i.time);
-                if now - self.last_hotkey_at > 0.25 {
+                let now = std::time::Instant::now();
+                if now.duration_since(self.last_hotkey_at).as_secs_f64() > 0.25 {
                     self.last_hotkey_at = now;
                     self.visible = !self.visible;
                     if self.visible {
                         self.selected = None;
                     }
+                    trace(&format!("visible -> {}", self.visible));
+                } else {
+                    trace("hotkey: debounced");
                 }
             }
         }
@@ -693,6 +749,14 @@ impl EguiOverlay for SnapApp {
     }
 }
 
+fn trace(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("the-snap.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{:?} {}", std::time::SystemTime::now(), msg);
+    }
+}
+
 impl SnapApp {
     #[allow(non_snake_case)]
     fn draw_flower(
@@ -700,13 +764,11 @@ impl SnapApp {
         egui_context: &egui::Context,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
-        // Линейный мастер-clock: фазы идут строго по очереди.
         let dt = egui_context.input(|i| i.stable_dt).clamp(0.0, 0.05);
         let speed = self.config.anim_speed.clamp(0.05, 1.0);
-        let duration = 0.1375 / speed; // 0.55 * 0.25 — калибровка «25% = как было»
+        let duration = 0.1375 / speed;
         self.anim = (self.anim + if self.visible { dt } else { -dt } / duration).clamp(0.0, 1.0);
         let p = self.anim;
-
         let acc = self.accent_color();
         let COL_CIRCLE = darken(acc, 0.55);
         let COL_CIRCLE_HOVER = acc;
@@ -716,57 +778,71 @@ impl SnapApp {
         let COL_ARC = lighten(acc, 0.25);
         let COL_MUTED = lerp_color(acc, egui::Color32::from_rgb(185, 185, 195), 0.62);
 
+        // Парковка вместо hide(): скрытое окно глушит цикл рендера,
+        // и панель потом «не открывается ничем». Припаркованное окно 8×8
+        // за пределами экрана не видно и никому не мешает.
         if !self.visible && p <= 0.0 {
             self.selected = None;
-            glfw_backend.set_passthrough(true);
-            if !self.window_hidden {
-                glfw_backend.window.hide();
-                self.window_hidden = true;
+            let park = (-32000, -32000, 8, 8);
+            if self.last_rect != Some(park) {
+                glfw_backend.window.set_pos(park.0, park.1);
+                glfw_backend.window.set_size(park.2, park.3);
+                self.last_rect = Some(park);
+                trace("flower: parked");
             }
+            self.set_passthrough_cached(glfw_backend, true);
             egui_context.request_repaint_after(Duration::from_millis(50));
             return;
         }
 
-        // Панель открывается — окно должно существовать на экране.
-        if self.window_hidden {
-            glfw_backend.window.show();
-            self.window_hidden = false;
-        }
-
-        // Дал ли драйвер альфа-канал фреймбуферу. Если нет — оверлей непрозрачен,
-        // тогда работаем компактным окном по размеру веера, а не во весь экран.
-        let transparent = glfw_backend.window.is_framebuffer_transparent();
-
+        let ppp = egui_context.pixels_per_point();
         let (wx, wy, ww, wh) = glfw_backend
             .glfw
             .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
 
-        let radius = wh as f32 * 0.55;
+        // Логические размеры панели; физика = logical * ppp, окно ставим в пространстве GLFW.
+        let avail_w = ww as f32 / ppp;
+        let avail_h = wh as f32 / ppp;
+        let radius = (avail_h * 0.55).min(560.0);
         let max_angle = 75.0_f32.to_radians();
         let base_r = 54.0;
+        let panel_w = (2.0 * radius * max_angle.sin() + 2.0 * base_r + 48.0).min(avail_w);
+        let panel_h = (radius + base_r + 72.0).min(avail_h);
+        let phys_w = (panel_w * ppp).round() as i32;
+        let phys_h = (panel_h * ppp).round() as i32;
+        let tx = wx + (ww - phys_w) / 2;
+        let ty = wy + wh - phys_h;
 
-        if transparent {
-            glfw_backend.window.set_pos(wx, wy);
-            glfw_backend.window.set_size(ww, wh);
-        } else {
-            let bw = (2.0 * radius * max_angle.sin() + 2.0 * base_r + 48.0) as i32;
-            let bh = (radius + base_r + 48.0) as i32;
-            let bw = bw.min(ww);
-            let bh = bh.min(wh);
-            glfw_backend.window.set_pos(wx + (ww - bw) / 2, wy + wh - bh);
-            glfw_backend.window.set_size(bw, bh);
+        let rect = (tx, ty, phys_w, phys_h);
+        if self.last_rect != Some(rect) {
+            self.last_rect = Some(rect);
+            glfw_backend.window.set_size(phys_w, phys_h);
+            glfw_backend.window.set_pos(tx, ty);
+            // Контрольный замер в том же пространстве GLFW: одна компенсация,
+            // если система зажмёт окно (у края экрана и т.п.).
+            let (ax, ay) = glfw_backend.window.get_pos();
+            let (aw, ah) = glfw_backend.window.get_size();
+            if (ax - tx).abs() > 1 || (ay - ty).abs() > 1 || (aw - phys_w).abs() > 1 || (ah - phys_h).abs() > 1 {
+                glfw_backend.window.set_pos(tx + (tx - ax), ty + (ty - ay));
+                glfw_backend.window.set_size(phys_w + (phys_w - aw), phys_h + (phys_h - ah));
+                trace(&format!("place: compensated actual=({ax},{ay},{aw}x{ah}) target=({tx},{ty},{phys_w}x{phys_h})"));
+            } else {
+                trace(&format!("place: ok ({tx},{ty},{phys_w}x{phys_h})"));
+            }
         }
 
+        self.set_passthrough_cached(glfw_backend, false);
+
+        // Канвас — ровно то, что egui считает экраном: фон всегда заполняет
+        // клиент целиком, центр веера — всегда центр окна. Никакой арифметики с ppp.
         let screen = egui_context.screen_rect();
         let (w, h) = (screen.width(), screen.height());
+        let panel_rect = screen;
         let center = egui::pos2(w * 0.5, h);
         // let time = egui_context.input(|i| i.time) as f32;
 
         let apps = &self.config.apps;
         let count = apps.len();
-        let radius = h * 0.55;
-        let max_angle = 75.0_f32.to_radians();
-        let base_r = 54.0;
 
         // Быстрый выбор с клавиатуры.
         if self.visible && count > 0 {
@@ -839,19 +915,17 @@ impl SnapApp {
         }
 
         // Затемнение фона для фокуса.
-        let scrim_t = ease_out_cubic((p / 0.30).clamp(0.0, 1.0));
+        let COL_PANEL = lerp_color(egui::Color32::from_rgb(13, 13, 19), acc, 0.07);
         let bg = egui_context.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             egui::Id::new("snap_scrim"),
         ));
-        if transparent {
-            bg.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(8, 8, 16, (112.0 * scrim_t) as u8));
-            bg.circle_filled(center, h * 0.5, egui::Color32::from_rgba_unmultiplied(96, 84, 210, (16.0 * scrim_t) as u8));
-            bg.circle_filled(center, h * 0.28, egui::Color32::from_rgba_unmultiplied(120, 100, 240, (14.0 * scrim_t) as u8));
-        } else {
-            // Непрозрачный режим: тёмная подложка панели вместо затемнения рабочего стола.
-            bg.rect_filled(screen, 14.0, egui::Color32::from_rgb(15, 15, 23));
-        }
+        bg.rect_filled(panel_rect, 16.0, COL_PANEL);
+        bg.rect_stroke(
+            panel_rect.shrink(0.5),
+            16.0,
+            egui::Stroke::new(1.0_f32, with_alpha(COL_STROKE, 110)),
+        );
 
         // Наведение: ближайший к курсору круг.
         let mut hovered: Option<usize> = None;
@@ -995,7 +1069,7 @@ impl SnapApp {
                         egui::Align2::CENTER_CENTER,
                         "ЛКМ — запуск · 1–9 — быстрый запуск · стрелки + Enter — выбор · Esc / ПКМ — скрыть",
                         egui::FontId::proportional(13.0),
-                        with_alpha(COL_MUTED, (150.0 * scrim_t) as u8),
+                        with_alpha(COL_MUTED, (170.0 * p) as u8),
                     );
                 }
 
@@ -1163,6 +1237,19 @@ impl SnapApp {
                 any_changed = true;
             }
         });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Масштаб интерфейса:");
+            ui.spacing_mut().slider_width = 220.0;
+            let s = egui::Slider::new(&mut self.config.ui_scale, 0.75..=2.5)
+                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32));
+            if ui.add(s)
+                .on_hover_text("Если текст мелкий (4K и т.п.) или крупный — подстрой под монитор")
+                .changed()
+            {
+                any_changed = true;
+            }
+        });
         ui.add_space(6.0);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1300,6 +1387,10 @@ impl SnapApp {
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let name = wide("Local\\the-snap-single-instance");
+        if let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            let _ = h;
+        }
     }
     let app = SnapApp::new();
     start(app);
