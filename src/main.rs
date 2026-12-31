@@ -1,27 +1,48 @@
 use std::ffi::c_void;
 use std::process::Command;
+use std::time::Duration;
 
 use egui_overlay::{start, EguiOverlay};
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager,
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use serde::{Deserialize, Serialize};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuId, MenuItem},
     TrayIcon, TrayIconBuilder,
 };
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, WM_NCLBUTTONDOWN,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
+    WM_NCLBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+
+// Скрытое хранилище настроек (вместо config.toml).
+const REG_PATH: &str = "Software\\the-snap";
+const REG_VALUE: &str = "Apps";
+
+// Палитра: фиолетовые круги + янтарные иглы.
+const COL_HUB: egui::Color32 = egui::Color32::from_rgb(255, 198, 100);
+// const COL_HUB_CORE: egui::Color32 = egui::Color32::from_rgb(255, 226, 168);
+// const COL_NEEDLE_TIP: egui::Color32 = egui::Color32::from_rgb(255, 108, 128);
+const COL_CIRCLE: egui::Color32 = egui::Color32::from_rgb(54, 50, 116);
+const COL_CIRCLE_HOVER: egui::Color32 = egui::Color32::from_rgb(112, 100, 240);
+const COL_STROKE: egui::Color32 = egui::Color32::from_rgb(126, 118, 216);
+const COL_STROKE_HOVER: egui::Color32 = egui::Color32::from_rgb(230, 226, 255);
+const COL_MUTED: egui::Color32 = egui::Color32::from_rgb(170, 166, 212);
+const COL_ARC: egui::Color32 = egui::Color32::from_rgb(152, 144, 234);
 
 #[derive(Deserialize, Serialize, Clone, Default)]
 struct AppEntry {
@@ -54,11 +75,15 @@ enum TitleButton {
 struct SnapApp {
     config: AppConfig,
     visible: bool,
+    anim: f32, // общий прогресс разворачивания панели (0..1)
+    selected: Option<usize>,
     mode: Mode,
     settings_initialized: bool,
     settings_maximized: bool,
     settings_restore_rect: Option<(i32, i32, i32, i32)>,
     window_initialized: bool,
+    saved_at: f64,
+    last_hotkey_at: f64,
     _hotkey_manager: GlobalHotKeyManager,
     toggle_hotkey_id: u32,
     _tray: TrayIcon,
@@ -66,161 +91,187 @@ struct SnapApp {
     tray_quit_id: MenuId,
 }
 
+// ---------- скрытое хранилище (реестр) ----------
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn registry_load() -> Option<AppConfig> {
+    unsafe {
+        let subkey = wide(REG_PATH);
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() {
+            return None;
+        }
+        let name = wide(REG_VALUE);
+        let mut bytes: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut bytes),
+        );
+        if status.is_err() || bytes == 0 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; bytes as usize];
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut bytes),
+        );
+        let _ = RegCloseKey(hkey);
+        if status.is_err() {
+            return None;
+        }
+        let units: Vec<u16> = buf[..bytes as usize]
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        toml::from_str(text.trim_end_matches('\0')).ok()
+    }
+}
+
+fn registry_save(config: &AppConfig) -> bool {
+    let Ok(text) = toml::to_string(config) else {
+        return false;
+    };
+    unsafe {
+        let subkey = wide(REG_PATH);
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() {
+            return false;
+        }
+        let name = wide(REG_VALUE);
+        let data = wide(&text); // UTF-16 с нулевым терминатором
+        let bytes: &[u8] =
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+        let status = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+        status.is_ok()
+    }
+}
+
 fn load_config() -> AppConfig {
-    std::fs::read_to_string("config.toml")
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default()
+    if let Some(cfg) = registry_load() {
+        return cfg;
+    }
+    // Миграция со старого config.toml: импортируем и удаляем файл.
+    let mut paths = vec![std::path::PathBuf::from("config.toml")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("config.toml"));
+        }
+    }
+    for path in &paths {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if let Ok(cfg) = toml::from_str::<AppConfig>(&s) {
+                let _ = registry_save(&cfg);
+                let _ = std::fs::remove_file(path);
+                return cfg;
+            }
+        }
+    }
+    // Первый запуск — стартовый набор.
+    let cfg = AppConfig {
+        apps: vec![
+            AppEntry { name: "Explorer".into(), command: "explorer.exe".into() },
+            AppEntry { name: "Notepad".into(), command: "notepad.exe".into() },
+            AppEntry { name: "PowerShell".into(), command: "powershell.exe".into() },
+        ],
+    };
+    let _ = registry_save(&cfg);
+    cfg
+}
+
+// ---------- оформление / утилиты ----------
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = egui::Color32::from_rgb(15, 15, 23);
+    v.window_fill = egui::Color32::from_rgb(20, 20, 30);
+    v.extreme_bg_color = egui::Color32::from_rgb(26, 26, 40);
+    v.faint_bg_color = egui::Color32::from_rgb(22, 22, 34);
+    v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 28, 44);
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(38, 38, 60);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 56, 96);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(96, 86, 220);
+    v.widgets.open.bg_fill = egui::Color32::from_rgb(48, 46, 78);
+    v.selection.bg_fill = egui::Color32::from_rgb(96, 86, 220);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 195, 255));
+    v.hyperlink_color = egui::Color32::from_rgb(150, 140, 255);
+    v.warn_fg_color = egui::Color32::from_rgb(255, 190, 90);
+    v.error_fg_color = egui::Color32::from_rgb(255, 110, 120);
+    ctx.set_visuals(v);
 }
 
 fn make_icon() -> tray_icon::Icon {
     let size = 32u32;
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
     let c = size as f32 / 2.0;
+    let needles = [-0.6_f32, 0.0, 0.6];
     for y in 0..size {
         for x in 0..size {
             let dx = x as f32 - c + 0.5;
             let dy = y as f32 - c + 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist < size as f32 * 0.42 {
-                rgba.extend_from_slice(&[130, 130, 230, 255]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            let idx = ((y * size + x) * 4) as usize;
+            if dist < 13.0 {
+                rgba[idx..idx + 4].copy_from_slice(&[96, 86, 220, 255]);
+            }
+            if dist > 3.0 && dist < 14.5 {
+                let ang = dx.atan2(-dy);
+                for na in needles {
+                    if (ang - na).abs() < 0.07 {
+                        rgba[idx..idx + 4].copy_from_slice(&[255, 198, 100, 255]);
+                    }
+                }
+            }
+            if dist < 3.0 {
+                rgba[idx..idx + 4].copy_from_slice(&[255, 226, 168, 255]);
             }
         }
     }
     tray_icon::Icon::from_rgba(rgba, size, size).expect("icon")
 }
 
-fn set_taskbar_visible(hwnd_ptr: *mut c_void, show: bool) {
-    unsafe {
-        let hwnd = HWND(hwnd_ptr);
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_style = if show {
-            (style & !(WS_EX_TOOLWINDOW.0 as isize)) | (WS_EX_APPWINDOW.0 as isize)
-        } else {
-            (style & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
-        };
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+fn with_alpha(c: egui::Color32, a: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-/// Гарантирует borderless-стиль (WS_POPUP) — мы рисуем свою шапку с 3 кнопками.
-fn set_borderless(hwnd_ptr: *mut c_void) {
-    unsafe {
-        let hwnd = HWND(hwnd_ptr);
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let new_style = (style & !0x00CF_0000) | WS_POPUP | WS_VISIBLE;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-fn set_window_topmost(hwnd_ptr: *mut c_void, topmost: bool) {
-    unsafe {
-        let hwnd = HWND(hwnd_ptr);
-        let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        let _ = SetWindowPos(
-            hwnd,
-            insert_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
-fn titlebar_button(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    id: egui::Id,
-    kind: TitleButton,
-) -> bool {
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let painter = ui.painter();
-
-    if response.hovered() {
-        let bg = if matches!(kind, TitleButton::Close) {
-            egui::Color32::from_rgb(232, 17, 35)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 32)
-        };
-        painter.rect_filled(rect, 0.0, bg);
-    }
-
-    let stroke = egui::Stroke::new(1.4, egui::Color32::from_rgb(230, 230, 240));
-    let c = rect.center();
-    match kind {
-        TitleButton::Minimize => {
-            painter.line_segment(
-                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
-                stroke,
-            );
-        }
-        TitleButton::Maximize => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)),
-                0.0,
-                stroke,
-            );
-        }
-        TitleButton::Restore => {
-            let r1 = egui::Rect::from_min_size(
-                egui::pos2(c.x - 5.0, c.y - 3.0),
-                egui::vec2(8.0, 8.0),
-            );
-            let r2 = egui::Rect::from_min_size(
-                egui::pos2(c.x - 3.0, c.y - 5.0),
-                egui::vec2(8.0, 8.0),
-            );
-            painter.rect_stroke(r1, 0.0, stroke);
-            painter.rect_stroke(r2, 0.0, stroke);
-        }
-        TitleButton::Close => {
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 5.0, c.y - 5.0),
-                    egui::pos2(c.x + 5.0, c.y + 5.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 5.0, c.y + 5.0),
-                    egui::pos2(c.x + 5.0, c.y - 5.0),
-                ],
-                stroke,
-            );
-        }
-    }
-    response.clicked()
-}
-
-fn quad_bezier(p0: egui::Pos2, p1: egui::Pos2, p2: egui::Pos2, t: f32) -> egui::Pos2 {
-    let u = 1.0 - t;
-    egui::pos2(
-        u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x,
-        u * u * p0.y + 2.0 * u * t * p1.y + t * t * p2.y,
-    )
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -242,7 +293,6 @@ fn draw_gradient_line(
         return;
     }
     let n = egui::vec2(-dir.y, dir.x) / len * (width * 0.5);
-
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(from + n, c_from);
     mesh.colored_vertex(from - n, c_from);
@@ -253,10 +303,86 @@ fn draw_gradient_line(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn set_taskbar_visible(hwnd_ptr: *mut c_void, show: bool) {
+    unsafe {
+        let hwnd = HWND(hwnd_ptr);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_style = if show {
+            (style & !(WS_EX_TOOLWINDOW.0 as isize)) | (WS_EX_APPWINDOW.0 as isize)
+        } else {
+            (style & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+        let _ = SetWindowPos(
+            hwnd, HWND::default(), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn set_borderless(hwnd_ptr: *mut c_void) {
+    unsafe {
+        let hwnd = HWND(hwnd_ptr);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let new_style = (style & !0x00CF_0000) | WS_POPUP | WS_VISIBLE;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+        let _ = SetWindowPos(
+            hwnd, HWND::default(), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn set_window_topmost(hwnd_ptr: *mut c_void, topmost: bool) {
+    unsafe {
+        let hwnd = HWND(hwnd_ptr);
+        let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(
+            hwnd, insert_after, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn titlebar_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, kind: TitleButton) -> bool {
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        let bg = if matches!(kind, TitleButton::Close) {
+            egui::Color32::from_rgb(232, 17, 35)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+        };
+        painter.rect_filled(rect, 0.0, bg);
+    }
+    let stroke = egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(230, 230, 240));
+    let c = rect.center();
+    match kind {
+        TitleButton::Minimize => {
+            painter.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], stroke);
+        }
+        TitleButton::Maximize => {
+            painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, stroke);
+        }
+        TitleButton::Restore => {
+            let r1 = egui::Rect::from_min_size(egui::pos2(c.x - 5.0, c.y - 3.0), egui::vec2(8.0, 8.0));
+            let r2 = egui::Rect::from_min_size(egui::pos2(c.x - 3.0, c.y - 5.0), egui::vec2(8.0, 8.0));
+            painter.rect_stroke(r1, 0.0, stroke);
+            painter.rect_stroke(r2, 0.0, stroke);
+        }
+        TitleButton::Close => {
+            painter.line_segment([egui::pos2(c.x - 5.0, c.y - 5.0), egui::pos2(c.x + 5.0, c.y + 5.0)], stroke);
+            painter.line_segment([egui::pos2(c.x - 5.0, c.y + 5.0), egui::pos2(c.x + 5.0, c.y - 5.0)], stroke);
+        }
+    }
+    response.clicked()
+}
+
+// ---------- приложение ----------
+
 impl SnapApp {
     fn new() -> Self {
         let config = load_config();
-
         let hotkey_manager =
             GlobalHotKeyManager::new().expect("Не удалось создать менеджер горячих клавиш");
         let toggle_hotkey = HotKey::new(Some(Modifiers::ALT), Code::KeyX);
@@ -272,7 +398,6 @@ impl SnapApp {
         let tray_quit_id = quit_item.id().clone();
         let _ = menu.append(&settings_item);
         let _ = menu.append(&quit_item);
-
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_icon(make_icon())
@@ -283,11 +408,15 @@ impl SnapApp {
         Self {
             config,
             visible: false,
+            anim: 0.0,
+            selected: None,
             mode: Mode::Flower,
             settings_initialized: false,
             settings_maximized: false,
             settings_restore_rect: None,
             window_initialized: false,
+            saved_at: -100.0,
+            last_hotkey_at: -100.0,
             _hotkey_manager: hotkey_manager,
             toggle_hotkey_id,
             _tray: tray,
@@ -297,29 +426,24 @@ impl SnapApp {
     }
 
     fn save_config(&self) {
-        if let Ok(s) = toml::to_string(&self.config) {
-            let _ = std::fs::write("config.toml", s);
-        }
+        let _ = registry_save(&self.config);
     }
 
     fn launch_app(&self, index: usize) {
         if let Some(app) = self.config.apps.get(index) {
+            if app.command.trim().is_empty() {
+                return;
+            }
             if let Err(e) = Command::new(&app.command).spawn() {
                 eprintln!("Не удалось запустить {}: {}", app.name, e);
             }
         }
     }
 
-    fn toggle_maximize(
-        &mut self,
-        glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
-    ) {
+    fn toggle_maximize(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
         let (wx, wy, ww, wh) = glfw_backend
             .glfw
-            .with_primary_monitor(|_, m| {
-                m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080))
-            });
-
+            .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
         if !self.settings_maximized {
             let pos = glfw_backend.window.get_pos();
             let size = glfw_backend.window.get_size();
@@ -340,16 +464,18 @@ impl SnapApp {
         if self.mode == Mode::Settings {
             unsafe {
                 let hwnd = HWND(glfw_backend.window.get_win32_window() as *mut c_void);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
             return;
         }
         self.mode = Mode::Settings;
         self.visible = false;
+        self.anim = 0.0;
+        self.selected = None;
         self.settings_initialized = false;
         self.settings_maximized = false;
         self.settings_restore_rect = None;
-
         let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
         set_borderless(ptr);
         set_window_topmost(ptr, false);
@@ -359,10 +485,11 @@ impl SnapApp {
     fn exit_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
         self.mode = Mode::Flower;
         self.visible = false;
+        self.anim = 0.0;
+        self.selected = None;
         self.settings_initialized = false;
         self.settings_maximized = false;
         self.settings_restore_rect = None;
-
         let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
         set_borderless(ptr);
         set_window_topmost(ptr, true);
@@ -380,6 +507,7 @@ impl EguiOverlay for SnapApp {
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
             set_taskbar_visible(ptr, false);
+            apply_theme(egui_context);
             self.window_initialized = true;
         }
 
@@ -391,38 +519,324 @@ impl EguiOverlay for SnapApp {
             }
         }
 
-        if let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.id() == self.toggle_hotkey_id && self.mode == Mode::Flower {
-                self.visible = true;
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            if event.id() == self.toggle_hotkey_id
+                && event.state() == HotKeyState::Pressed
+                && self.mode == Mode::Flower
+            {
+                let now = egui_context.input(|i| i.time);
+                if now - self.last_hotkey_at > 0.25 {
+                    self.last_hotkey_at = now;
+                    self.visible = !self.visible;
+                    if self.visible {
+                        self.selected = None;
+                    }
+                }
             }
         }
 
         if egui_context.input(|i| i.key_pressed(egui::Key::Escape)) {
             match self.mode {
                 Mode::Settings => self.exit_settings(glfw_backend),
-                Mode::Flower => {
-                    if self.visible {
-                        self.visible = false;
-                    }
-                }
+                Mode::Flower => self.visible = false,
             }
         }
 
         match self.mode {
-            Mode::Settings => {
-                let _ = egui_context.animate_bool_with_time(
-                    egui::Id::new("snap_anim"),
-                    false,
-                    0.28,
-                );
-                self.draw_settings(egui_context, glfw_backend);
-            }
+            Mode::Settings => self.draw_settings(egui_context, glfw_backend),
             Mode::Flower => self.draw_flower(egui_context, glfw_backend),
         }
     }
 }
 
 impl SnapApp {
+    fn draw_flower(
+        &mut self,
+        egui_context: &egui::Context,
+        glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
+    ) {
+        // Линейный мастер-clock: фазы идут строго по очереди.
+        let dt = egui_context.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        self.anim = (self.anim + if self.visible { dt } else { -dt } / 0.55).clamp(0.0, 1.0);
+        let p = self.anim;
+
+        if !self.visible && p <= 0.0 {
+            self.selected = None;
+            glfw_backend.set_passthrough(true);
+            egui_context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
+        let (wx, wy, ww, wh) = glfw_backend
+            .glfw
+            .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
+        glfw_backend.window.set_pos(wx, wy);
+        glfw_backend.window.set_size(ww, wh);
+
+        let screen = egui_context.screen_rect();
+        let (w, h) = (screen.width(), screen.height());
+        let center = egui::pos2(w * 0.5, h);
+        let time = egui_context.input(|i| i.time) as f32;
+
+        let apps = &self.config.apps;
+        let count = apps.len();
+        let radius = h * 0.55;
+        let max_angle = 75.0_f32.to_radians();
+        let base_r = 54.0;
+
+        // Быстрый выбор с клавиатуры.
+        if self.visible && count > 0 {
+            let (left, right, enter) = egui_context.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            if left {
+                self.selected = Some(self.selected.map_or(count - 1, |s| if s == 0 { count - 1 } else { s - 1 }));
+            }
+            if right {
+                self.selected = Some(self.selected.map_or(0, |s| (s + 1) % count));
+            }
+            let mut quick: Option<usize> = None;
+            egui_context.input(|i| {
+                const KEYS: [egui::Key; 9] = [
+                    egui::Key::Num1, egui::Key::Num2, egui::Key::Num3,
+                    egui::Key::Num4, egui::Key::Num5, egui::Key::Num6,
+                    egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
+                ];
+                for (k, key) in KEYS.iter().enumerate() {
+                    if i.key_pressed(*key) && k < count {
+                        quick = Some(k);
+                    }
+                }
+            });
+            if enter {
+                if let Some(s) = self.selected {
+                    quick = Some(s);
+                }
+            }
+            if let Some(i) = quick {
+                self.launch_app(i);
+                self.visible = false;
+                self.selected = None;
+            }
+        }
+
+        // Финальные углы кругов на дуге.
+        let mut angles = Vec::with_capacity(count);
+        for i in 0..count {
+            angles.push(if count == 1 {
+                0.0
+            } else {
+                -max_angle + 2.0 * max_angle * (i as f32) / ((count - 1) as f32)
+            });
+        }
+
+        // Фаза 1: круги расходятся от центра и равномерно распределяются по дуге.
+        // Задержка — от середины к краям (симметричное раскрытие).
+        let mut order: Vec<usize> = (0..count).collect();
+        let mid = (count as f32 - 1.0) * 0.5;
+        order.sort_by_key(|&i| ((i as f32 - mid).abs() * 2.0) as usize);
+        let mut delay = vec![0.0_f32; count];
+        for (rank, &i) in order.iter().enumerate() {
+            delay[i] = (rank as f32 * 0.05).min(0.24);
+        }
+        let mut positions = Vec::with_capacity(count);
+        let mut locals = Vec::with_capacity(count);
+        for i in 0..count {
+            let local = ((p - delay[i]) / 0.38).clamp(0.0, 1.0);
+            let e = ease_out_cubic(local);
+            let a = angles[i] * e;
+            let r = radius * e;
+            positions.push(center + egui::vec2(a.sin(), -a.cos()) * r);
+            locals.push(e);
+        }
+
+        // Затемнение фона для фокуса.
+        let scrim_t = ease_out_cubic((p / 0.30).clamp(0.0, 1.0));
+        let bg = egui_context.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("snap_scrim"),
+        ));
+        bg.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(8, 8, 16, (112.0 * scrim_t) as u8));
+        // bg.circle_filled(center, h * 0.5, egui::Color32::from_rgba_unmultiplied(96, 84, 210, (16.0 * scrim_t) as u8));
+        // bg.circle_filled(center, h * 0.28, egui::Color32::from_rgba_unmultiplied(120, 100, 240, (14.0 * scrim_t) as u8));
+
+        // Наведение: ближайший к курсору круг.
+        let mut hovered: Option<usize> = None;
+        if self.visible && count > 0 {
+            if let Some(hp) = egui_context.input(|i| i.pointer.hover_pos()) {
+                let mut best_i = 0;
+                let mut best_d = f32::MAX;
+                for (i, pp) in positions.iter().enumerate() {
+                    let d = hp.distance(*pp);
+                    if d < best_d {
+                        best_d = d;
+                        best_i = i;
+                    }
+                }
+                hovered = Some(best_i);
+            }
+        }
+        let effective = hovered.or(self.selected).filter(|&i| i < count);
+
+        let mut click_pos: Option<egui::Pos2> = None;
+        let mut right_clicked = false;
+
+        egui::Area::new(egui::Id::new("snap_flower"))
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(egui_context, |ui| {
+                let (_rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+                let painter = ui.painter();
+
+                // Направляющая дуга.
+                if count >= 2 {
+                    let guide_t = ease_out_cubic(((p - 0.10) / 0.50).clamp(0.0, 1.0));
+                    if guide_t > 0.0 {
+                        let mut pts = Vec::with_capacity(65);
+                        for s in 0..=64 {
+                            let a = angles[0] + (angles[count - 1] - angles[0]) * (s as f32 / 64.0);
+                            pts.push(center + egui::vec2(a.sin(), -a.cos()) * radius);
+                        }
+                        painter.add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new(1.0_f32, with_alpha(COL_ARC, (52.0 * guide_t) as u8)),
+                        ));
+                    }
+                }
+
+                // Фаза 2: иглы между кругами, растут из центра дуги (цвета — как у кругов).
+                let needle_count = if count >= 2 { count - 1 } else { count };
+                for j in 0..needle_count {
+                    let nd = (j as f32 * 0.03).min(0.12);
+                    let nl = ease_out_cubic(((p - 0.60 - nd) / 0.28).clamp(0.0, 1.0));
+                    if nl <= 0.0 {
+                        continue;
+                    }
+                    let (na, max_len) = if count >= 2 {
+                        ((angles[j] + angles[j + 1]) * 0.5, radius * 0.92)
+                    } else {
+                        (angles[0], (radius - base_r - 12.0).max(40.0))
+                    };
+                    let tip = center + egui::vec2(na.sin(), -na.cos()) * (max_len * nl);
+                    let a = (235.0 * nl) as u8;
+                    // мягкое свечение вокруг иглы
+                    draw_gradient_line(painter, center, tip,
+                        with_alpha(COL_CIRCLE_HOVER, (40.0 * nl) as u8),
+                        with_alpha(COL_STROKE, (26.0 * nl) as u8), 8.0);
+                    // сама игла: фиолетовый градиент, светлеющий к острию
+                    draw_gradient_line(painter, center, tip,
+                        with_alpha(COL_STROKE, a),
+                        with_alpha(COL_STROKE_HOVER, a), 2.2);
+                    painter.circle_filled(tip, 2.6, with_alpha(COL_STROKE_HOVER, a));
+                }
+
+                // Круги.
+                for i in 0..count {
+                    let e = locals[i];
+                    if e <= 0.001 {
+                        continue;
+                    }
+                    let pp = positions[i];
+                    let is_active = effective == Some(i);
+                    let ht = egui_context.animate_bool_with_time(egui::Id::new("snap_hover").with(i), is_active, 0.12);
+                    let r = (base_r + 7.0 * ht) * e.max(0.05);
+                    let alpha = (255.0 * e) as u8;
+                    let fill = with_alpha(lerp_color(COL_CIRCLE, COL_CIRCLE_HOVER, ht), alpha);
+                    let stroke_c = with_alpha(lerp_color(COL_STROKE, COL_STROKE_HOVER, ht), alpha);
+                    if ht > 0.01 {
+                        painter.circle_filled(pp, r + 10.0 * ht, with_alpha(COL_CIRCLE_HOVER, (36.0 * ht * e) as u8));
+                    }
+                    painter.circle_filled(pp, r, fill);
+                    painter.circle_stroke(pp, r, egui::Stroke::new(2.0 + 1.2 * ht, stroke_c));
+                    if self.selected == Some(i) && hovered != Some(i) {
+                        painter.circle_stroke(pp, r + 5.0, egui::Stroke::new(1.5_f32, with_alpha(COL_HUB, (220.0 * e) as u8)));
+                    }
+                    let job = egui::text::LayoutJob::simple(
+                        apps[i].name.clone(),
+                        egui::FontId::proportional(15.0),
+                        with_alpha(egui::Color32::WHITE, alpha),
+                        r * 1.6,
+                    );
+                    let galley = painter.layout_job(job);
+                    painter.galley(pp - galley.size() * 0.5, galley, egui::Color32::WHITE);
+                    if i < 9 {
+                        painter.text(
+                            pp + egui::vec2(0.0, r + 13.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", i + 1),
+                            egui::FontId::proportional(12.0),
+                            with_alpha(if is_active { COL_HUB } else { COL_MUTED }, (170.0 * e) as u8),
+                        );
+                    }
+                }
+
+                // Центр дуги (источник игл).
+                // let hub_t = ease_out_cubic((p / 0.15).clamp(0.0, 1.0));
+                // let pulse = 1.0 + 0.10 * (time * 2.4).sin() * p;
+                // painter.circle_filled(center, 30.0 * hub_t * pulse, with_alpha(COL_HUB, (26.0 * hub_t) as u8));
+                // painter.circle_filled(center, 13.0 * hub_t * pulse, with_alpha(COL_HUB, (90.0 * hub_t) as u8));
+                // painter.circle_filled(center, 6.5 * hub_t * pulse, with_alpha(COL_HUB_CORE, (255.0 * hub_t) as u8));
+
+                // Подсказка / пустое состояние.
+                if count == 0 {
+                    painter.text(
+                        egui::pos2(w * 0.5, h * 0.42),
+                        egui::Align2::CENTER_CENTER,
+                        "Список приложений пуст",
+                        egui::FontId::proportional(22.0),
+                        with_alpha(egui::Color32::WHITE, (230.0 * p) as u8),
+                    );
+                    painter.text(
+                        egui::pos2(w * 0.5, h * 0.42 + 30.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Добавьте программы через иконку в трее: «Открыть окно настроек»",
+                        egui::FontId::proportional(14.0),
+                        with_alpha(COL_MUTED, (220.0 * p) as u8),
+                    );
+                } else {
+                    painter.text(
+                        egui::pos2(w * 0.5, 24.0),
+                        egui::Align2::CENTER_CENTER,
+                        "ЛКМ — запуск · 1–9 — быстрый запуск · стрелки + Enter — выбор · Esc / ПКМ — скрыть",
+                        egui::FontId::proportional(13.0),
+                        with_alpha(COL_MUTED, (150.0 * scrim_t) as u8),
+                    );
+                }
+
+                if response.clicked() {
+                    click_pos = response.interact_pointer_pos();
+                }
+                if response.secondary_clicked() {
+                    right_clicked = true;
+                }
+            });
+
+        if let Some(pos) = click_pos {
+        if self.visible && count > 0 {
+            let mut best_i = 0;
+            let mut best_d = f32::MAX;
+            for (i, pp) in positions.iter().enumerate() {
+                let d = pos.distance(*pp);
+                if d < best_d {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+                self.launch_app(best_i);
+            }
+            self.visible = false;
+        }
+        if right_clicked {
+            self.visible = false;
+        }
+
+        glfw_backend.set_passthrough(false);
+        egui_context.request_repaint();
+    }
+
     fn draw_settings(
         &mut self,
         egui_context: &egui::Context,
@@ -431,9 +845,7 @@ impl SnapApp {
         if !self.settings_initialized {
             let (wx, wy, ww, wh) = glfw_backend
                 .glfw
-                .with_primary_monitor(|_, m| {
-                    m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080))
-                });
+                .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
             let sw = 720;
             let sh = 520;
             let sx = wx + (ww - sw) / 2;
@@ -448,42 +860,21 @@ impl SnapApp {
         }
 
         glfw_backend.set_passthrough(false);
-
         let mut close_requested = false;
 
-        // --- Собственная шапка окна с 3 кнопками ---
+        // Собственная шапка окна.
         egui::TopBottomPanel::top("settings_titlebar")
             .exact_height(34.0)
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(28, 28, 34)))
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 24, 36)))
             .show(egui_context, |ui| {
                 let full_rect = ui.max_rect();
                 let btn_w = 42.0;
                 let h = full_rect.height();
-
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(full_rect.max.x - btn_w, full_rect.min.y),
-                    egui::vec2(btn_w, h),
-                );
-                let max_rect = egui::Rect::from_min_size(
-                    egui::pos2(full_rect.max.x - btn_w * 2.0, full_rect.min.y),
-                    egui::vec2(btn_w, h),
-                );
-                let min_rect = egui::Rect::from_min_size(
-                    egui::pos2(full_rect.max.x - btn_w * 3.0, full_rect.min.y),
-                    egui::vec2(btn_w, h),
-                );
-
-                let drag_rect = egui::Rect::from_min_max(
-                    full_rect.min,
-                    egui::pos2(full_rect.max.x - btn_w * 3.0, full_rect.max.y),
-                );
-
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    ui.id().with("title_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-
+                let close_rect = egui::Rect::from_min_size(egui::pos2(full_rect.max.x - btn_w, full_rect.min.y), egui::vec2(btn_w, h));
+                let max_rect = egui::Rect::from_min_size(egui::pos2(full_rect.max.x - btn_w * 2.0, full_rect.min.y), egui::vec2(btn_w, h));
+                let min_rect = egui::Rect::from_min_size(egui::pos2(full_rect.max.x - btn_w * 3.0, full_rect.min.y), egui::vec2(btn_w, h));
+                let drag_rect = egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x - btn_w * 3.0, full_rect.max.y));
+                let drag_resp = ui.interact(drag_rect, ui.id().with("title_drag"), egui::Sense::click_and_drag());
                 ui.painter().text(
                     egui::pos2(drag_rect.min.x + 10.0, drag_rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -491,33 +882,22 @@ impl SnapApp {
                     egui::FontId::proportional(14.0),
                     egui::Color32::from_rgb(225, 225, 235),
                 );
-
                 if titlebar_button(ui, min_rect, ui.id().with("btn_min"), TitleButton::Minimize) {
                     unsafe {
                         let hwnd = HWND(glfw_backend.window.get_win32_window() as *mut c_void);
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                     }
                 }
-
-                let max_kind = if self.settings_maximized {
-                    TitleButton::Restore
-                } else {
-                    TitleButton::Maximize
-                };
+                let max_kind = if self.settings_maximized { TitleButton::Restore } else { TitleButton::Maximize };
                 if titlebar_button(ui, max_rect, ui.id().with("btn_max"), max_kind) {
                     self.toggle_maximize(glfw_backend);
                 }
-
                 if titlebar_button(ui, close_rect, ui.id().with("btn_close"), TitleButton::Close) {
                     close_requested = true;
                 }
-
-                // Двойной клик по шапке — развернуть/восстановить
                 if drag_resp.double_clicked() {
                     self.toggle_maximize(glfw_backend);
                 }
-
-                // Перетаскивание окна через нативный Win32 caption-move
                 if drag_resp.drag_started() {
                     if self.settings_maximized {
                         self.toggle_maximize(glfw_backend);
@@ -530,268 +910,129 @@ impl SnapApp {
                 }
             });
 
-        // --- Основная область ---
-        egui::CentralPanel::default().show(egui_context, |ui| {
-            ui.add_space(4.0);
-            ui.label("Список приложений (имя и путь/команда):");
-            ui.add_space(6.0);
-
-            let mut to_remove: Option<usize> = None;
-            let mut any_changed = false;
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("apps_grid")
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([10.0, 6.0])
-                        .min_col_width(220.0)
-                        .show(ui, |ui| {
-                            ui.strong("Имя");
-                            ui.strong("Путь / команда");
-                            ui.strong("");
-                            ui.end_row();
-
-                            for (i, app) in self.config.apps.iter_mut().enumerate() {
-                                if ui.text_edit_singleline(&mut app.name).changed() {
-                                    any_changed = true;
-                                }
-                                if ui.text_edit_singleline(&mut app.command).changed() {
-                                    any_changed = true;
-                                }
-                                if ui.button("−").on_hover_text("Удалить").clicked() {
-                                    to_remove = Some(i);
-                                }
-                                ui.end_row();
-                            }
-                        });
-
-                    if let Some(i) = to_remove {
-                        self.config.apps.remove(i);
-                        any_changed = true;
+        // Нижняя строка: где хранятся данные / индикатор сохранения.
+        egui::TopBottomPanel::bottom("settings_footer")
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(20, 20, 30))
+                    .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+            )
+            .show(egui_context, |ui| {
+                ui.horizontal(|ui| {
+                    let now = egui_context.input(|i| i.time);
+                    if now - self.saved_at < 1.6 {
+                        ui.label(egui::RichText::new("✓ Сохранено").color(egui::Color32::from_rgb(120, 220, 140)).size(12.0));
+                    } else {
+                        ui.label(egui::RichText::new("Данные хранятся скрыто: реестр HKCU\\Software\\the-snap").color(egui::Color32::from_rgb(140, 140, 165)).size(12.0));
                     }
-
-                    ui.add_space(10.0);
-
-                    // Компактная кнопка добавления (не на всю ширину)
-                    ui.horizontal(|ui| {
-                        let add_btn = egui::Button::new("+  Добавить приложение")
-                            .min_size(egui::vec2(185.0, 28.0))
-                            .fill(egui::Color32::from_rgb(45, 55, 85));
-                        if ui.add(add_btn).clicked() {
-                            self.config.apps.push(AppEntry::default());
-                            any_changed = true;
-                        }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("Alt+X — панель запуска").color(egui::Color32::from_rgb(140, 140, 165)).size(12.0));
                     });
                 });
+            });
 
+        // Основная область.
+        egui::CentralPanel::default().show(egui_context, |ui| {
+            ui.add_space(6.0);
+            ui.heading(egui::RichText::new("Приложения быстрого запуска").size(18.0));
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Имя отображается на панели, команда — путь к .exe или имя программы из PATH.")
+                    .color(egui::Color32::from_rgb(150, 150, 175))
+                    .size(12.5),
+            );
+            ui.add_space(8.0);
+
+            let mut to_remove: Option<usize> = None;
+            let mut to_move: Option<(usize, usize)> = None;
+            let mut to_launch: Option<usize> = None;
+            let mut any_changed = false;
+
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if self.config.apps.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("Список пуст").size(16.0).color(egui::Color32::from_rgb(200, 200, 220)));
+                        ui.label(egui::RichText::new("Добавьте первое приложение кнопкой ниже.").color(egui::Color32::from_rgb(150, 150, 175)));
+                    });
+                    ui.add_space(12.0);
+                }
+                egui::Grid::new("apps_grid")
+                    .num_columns(6)
+                    .striped(true)
+                    .spacing([8.0, 6.0])
+                    .min_col_width(10.0)
+                    .show(ui, |ui| {
+                        ui.strong("Имя");
+                        ui.strong("Путь / команда");
+                        ui.strong("");
+                        ui.strong("");
+                        ui.strong("");
+                        ui.strong("");
+                        ui.end_row();
+                        let len = self.config.apps.len();
+                        for (i, app) in self.config.apps.iter_mut().enumerate() {
+                            if ui.add(egui::TextEdit::singleline(&mut app.name).desired_width(150.0).hint_text("Имя")).changed() {
+                                any_changed = true;
+                            }
+                            if ui.add(egui::TextEdit::singleline(&mut app.command).desired_width(250.0).hint_text("C:\\...\\app.exe или app.exe")).changed() {
+                                any_changed = true;
+                            }
+                            let can_launch = !app.command.trim().is_empty();
+                            if ui.add_enabled(can_launch, egui::Button::new("»").min_size(egui::vec2(26.0, 24.0))).on_hover_text("Запустить для проверки").clicked() {
+                                to_launch = Some(i);
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("^").min_size(egui::vec2(26.0, 24.0))).on_hover_text("Выше").clicked() {
+                                to_move = Some((i, i - 1));
+                            }
+                            if ui.add_enabled(i + 1 < len, egui::Button::new("v").min_size(egui::vec2(26.0, 24.0))).on_hover_text("Ниже").clicked() {
+                                to_move = Some((i, i + 1));
+                            }
+                            if ui.button(egui::RichText::new("−").color(egui::Color32::from_rgb(255, 120, 130))).on_hover_text("Удалить").clicked() {
+                                to_remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let add_btn = egui::Button::new("+  Добавить приложение")
+                        .min_size(egui::vec2(185.0, 28.0))
+                        .fill(egui::Color32::from_rgb(52, 48, 96));
+                    if ui.add(add_btn).clicked() {
+                        self.config.apps.push(AppEntry::default());
+                        any_changed = true;
+                    }
+                });
+            });
+
+            if let Some((a, b)) = to_move {
+                self.config.apps.swap(a, b);
+                any_changed = true;
+            }
+            if let Some(i) = to_remove {
+                self.config.apps.remove(i);
+                any_changed = true;
+            }
+            if let Some(i) = to_launch {
+                self.launch_app(i);
+            }
             if any_changed {
                 self.save_config();
+                self.saved_at = egui_context.input(|i| i.time);
             }
         });
 
-        // Тонкая рамка по периметру окна настроек
+        // Тонкая рамка по периметру.
         let screen = egui_context.screen_rect();
         egui_context
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("settings_border"),
-            ))
-            .rect_stroke(
-                screen,
-                0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(65, 65, 82)),
-            );
+            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings_border")))
+            .rect_stroke(screen, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 78, 160)));
 
         if close_requested {
             self.exit_settings(glfw_backend);
         }
-
-        egui_context.request_repaint();
-    }
-
-    fn draw_flower(
-        &mut self,
-        egui_context: &egui::Context,
-        glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
-    ) {
-        let anim_t =
-            egui_context.animate_bool_with_time(egui::Id::new("snap_anim"), self.visible, 0.28);
-
-        if !self.visible && anim_t <= 0.001 {
-            glfw_backend.set_passthrough(true);
-            egui_context.request_repaint();
-            return;
-        }
-
-        let (wx, wy, ww, wh) = glfw_backend
-            .glfw
-            .with_primary_monitor(|_, m| {
-                m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080))
-            });
-        glfw_backend.window.set_pos(wx, wy);
-        glfw_backend.window.set_size(ww, wh);
-
-        let screen = egui_context.screen_rect();
-        let w = screen.width();
-        let h = screen.height();
-        let center = egui::pos2(w / 2.0, h);
-
-        let apps = &self.config.apps;
-        let count = apps.len();
-
-        let radius = h * 0.55;
-        let max_angle = 75.0_f32.to_radians();
-        let mut finals: Vec<egui::Pos2> = Vec::with_capacity(count);
-        for i in 0..count {
-            let angle = if count == 1 {
-                0.0
-            } else {
-                -max_angle + 2.0 * max_angle * (i as f32) / ((count - 1) as f32)
-            };
-            finals.push(egui::pos2(
-                center.x + radius * angle.sin(),
-                center.y - radius * angle.cos(),
-            ));
-        }
-
-        let progress_base = if self.visible { anim_t } else { 1.0 - anim_t };
-        let n = count as f32;
-        let stagger = if count > 1 { 0.08 } else { 0.0 };
-        let src_show = egui::pos2(w * 0.10, h + 60.0);
-        let src_hide = egui::pos2(w * 0.90, h + 60.0);
-        let ctrl_y = h * 0.35;
-
-        let mut positions: Vec<egui::Pos2> = Vec::with_capacity(count);
-        for i in 0..count {
-            let local_raw = if count == 1 {
-                progress_base
-            } else {
-                (progress_base * (1.0 + stagger * (n - 1.0)) - stagger * i as f32).clamp(0.0, 1.0)
-            };
-            let local = ease_out_cubic(local_raw);
-            let final_pos = finals[i];
-
-            let pos = if self.visible {
-                let ctrl = egui::pos2((src_show.x + final_pos.x) * 0.5, ctrl_y);
-                quad_bezier(src_show, ctrl, final_pos, local)
-            } else {
-                let ctrl = egui::pos2((final_pos.x + src_hide.x) * 0.5, ctrl_y);
-                quad_bezier(final_pos, ctrl, src_hide, local)
-            };
-            positions.push(pos);
-        }
-
-        let hover_pos = egui_context.input(|i| i.pointer.hover_pos());
-        let hovered_index: Option<usize> = if self.visible {
-            hover_pos.and_then(|p| {
-                positions
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| {
-                        p.distance(**a)
-                            .partial_cmp(&p.distance(**b))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(i, _)| i)
-            })
-        } else {
-            None
-        };
-
-        let mut click_pos: Option<egui::Pos2> = None;
-        let mut right_clicked = false;
-
-        egui::Area::new(egui::Id::new("snap_flower"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .show(egui_context, |ui| {
-                let (_rect, response) =
-                    ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-                let painter = ui.painter();
-
-                for (i, pp) in positions.iter().enumerate() {
-                    let is_hovered = Some(i) == hovered_index;
-                    let c_center = if is_hovered {
-                        egui::Color32::from_rgba_unmultiplied(205, 205, 255, 235)
-                    } else {
-                        egui::Color32::from_rgba_unmultiplied(165, 165, 255, 191)
-                    };
-                    let c_petal = if is_hovered {
-                        egui::Color32::from_rgba_unmultiplied(190, 190, 255, 200)
-                    } else {
-                        egui::Color32::from_rgba_unmultiplied(140, 140, 220, 90)
-                    };
-                    let width = if is_hovered { 4.0 } else { 2.5 };
-                    draw_gradient_line(painter, center, *pp, c_center, c_petal, width);
-                }
-
-                let center_alpha = if self.visible {
-                    255
-                } else {
-                    (255.0 * progress_base) as u8
-                };
-                painter.circle_filled(
-                    center,
-                    8.0,
-                    egui::Color32::from_rgba_unmultiplied(150, 150, 230, center_alpha),
-                );
-
-                for (i, app) in apps.iter().enumerate() {
-                    let pp = positions[i];
-                    let is_hovered = Some(i) == hovered_index;
-                    let (fill, stroke, r) = if is_hovered {
-                        (
-                            egui::Color32::from_rgb(110, 110, 230),
-                            egui::Color32::from_rgb(210, 210, 255),
-                            60.0,
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(60, 60, 130),
-                            egui::Color32::from_rgb(100, 100, 180),
-                            54.0,
-                        )
-                    };
-                    painter.circle_filled(pp, r, fill);
-                    painter.circle_stroke(pp, r, egui::Stroke::new(2.0, stroke));
-                    painter.text(
-                        pp,
-                        egui::Align2::CENTER_CENTER,
-                        &app.name,
-                        egui::FontId::proportional(16.0),
-                        egui::Color32::WHITE,
-                    );
-                }
-
-                if response.clicked() {
-                    click_pos = response.interact_pointer_pos();
-                }
-                if response.secondary_clicked() {
-                    right_clicked = true;
-                }
-            });
-
-        if let Some(pos) = click_pos {
-            if self.visible && !positions.is_empty() {
-                let mut best_i = 0;
-                let mut best_d = f32::MAX;
-                for (i, pp) in positions.iter().enumerate() {
-                    let d = pos.distance(*pp);
-                    if d < best_d {
-                        best_d = d;
-                        best_i = i;
-                    }
-                }
-                self.launch_app(best_i);
-            }
-            self.visible = false;
-        }
-        if right_clicked {
-            self.visible = false;
-        }
-
-        glfw_backend.set_passthrough(false);
         egui_context.request_repaint();
     }
 }
