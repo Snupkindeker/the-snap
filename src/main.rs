@@ -30,6 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -103,6 +106,7 @@ struct SnapApp {
     autostart: bool,
     color_input: String,
     win_icons: Vec<HICON>,
+    window_hidden: bool,
 }
 
 // ---------- скрытое хранилище (реестр) ----------
@@ -512,6 +516,7 @@ impl SnapApp {
             autostart,
             color_input,
             win_icons: Vec::new(),
+            window_hidden: false,
         }
     }
 
@@ -590,6 +595,8 @@ impl SnapApp {
     }
 
     fn enter_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
+        glfw_backend.window.show();
+        self.window_hidden = false;
         if self.mode == Mode::Settings {
             unsafe {
                 let hwnd = HWND(glfw_backend.window.get_win32_window() as *mut c_void);
@@ -635,6 +642,10 @@ impl EguiOverlay for SnapApp {
         _default_gfx_backend: &mut egui_render_three_d::ThreeDBackend,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
+        let scale = glfw_backend.window.get_content_scale().0;
+        if scale.is_finite() && scale > 0.1 {
+            egui_context.set_pixels_per_point(scale.clamp(0.5, 4.0));
+        }
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
             set_taskbar_visible(ptr, false);
@@ -708,15 +719,43 @@ impl SnapApp {
         if !self.visible && p <= 0.0 {
             self.selected = None;
             glfw_backend.set_passthrough(true);
+            if !self.window_hidden {
+                glfw_backend.window.hide();
+                self.window_hidden = true;
+            }
             egui_context.request_repaint_after(Duration::from_millis(50));
             return;
         }
 
+        // Панель открывается — окно должно существовать на экране.
+        if self.window_hidden {
+            glfw_backend.window.show();
+            self.window_hidden = false;
+        }
+
+        // Дал ли драйвер альфа-канал фреймбуферу. Если нет — оверлей непрозрачен,
+        // тогда работаем компактным окном по размеру веера, а не во весь экран.
+        let transparent = glfw_backend.window.is_framebuffer_transparent();
+
         let (wx, wy, ww, wh) = glfw_backend
             .glfw
             .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
-        glfw_backend.window.set_pos(wx, wy);
-        glfw_backend.window.set_size(ww, wh);
+
+        let radius = wh as f32 * 0.55;
+        let max_angle = 75.0_f32.to_radians();
+        let base_r = 54.0;
+
+        if transparent {
+            glfw_backend.window.set_pos(wx, wy);
+            glfw_backend.window.set_size(ww, wh);
+        } else {
+            let bw = (2.0 * radius * max_angle.sin() + 2.0 * base_r + 48.0) as i32;
+            let bh = (radius + base_r + 48.0) as i32;
+            let bw = bw.min(ww);
+            let bh = bh.min(wh);
+            glfw_backend.window.set_pos(wx + (ww - bw) / 2, wy + wh - bh);
+            glfw_backend.window.set_size(bw, bh);
+        }
 
         let screen = egui_context.screen_rect();
         let (w, h) = (screen.width(), screen.height());
@@ -805,9 +844,14 @@ impl SnapApp {
             egui::Order::Background,
             egui::Id::new("snap_scrim"),
         ));
-        bg.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(8, 8, 16, (112.0 * scrim_t) as u8));
-        // bg.circle_filled(center, h * 0.5, egui::Color32::from_rgba_unmultiplied(96, 84, 210, (16.0 * scrim_t) as u8));
-        // bg.circle_filled(center, h * 0.28, egui::Color32::from_rgba_unmultiplied(120, 100, 240, (14.0 * scrim_t) as u8));
+        if transparent {
+            bg.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(8, 8, 16, (112.0 * scrim_t) as u8));
+            bg.circle_filled(center, h * 0.5, egui::Color32::from_rgba_unmultiplied(96, 84, 210, (16.0 * scrim_t) as u8));
+            bg.circle_filled(center, h * 0.28, egui::Color32::from_rgba_unmultiplied(120, 100, 240, (14.0 * scrim_t) as u8));
+        } else {
+            // Непрозрачный режим: тёмная подложка панели вместо затемнения рабочего стола.
+            bg.rect_filled(screen, 14.0, egui::Color32::from_rgb(15, 15, 23));
+        }
 
         // Наведение: ближайший к курсору круг.
         let mut hovered: Option<usize> = None;
@@ -1254,6 +1298,9 @@ impl SnapApp {
 }
 
 fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let app = SnapApp::new();
     start(app);
 }
