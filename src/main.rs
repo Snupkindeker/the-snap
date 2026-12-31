@@ -13,17 +13,17 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder,
 };
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, GetWindowLongPtrW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
-    SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    CreateIcon, DestroyIcon, GetWindowLongPtrW, HICON, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -32,17 +32,6 @@ const WS_VISIBLE: u32 = 0x1000_0000;
 // Скрытое хранилище настроек (вместо config.toml).
 const REG_PATH: &str = "Software\\the-snap";
 const REG_VALUE: &str = "Apps";
-
-// Палитра: фиолетовые круги + янтарные иглы.
-const COL_HUB: egui::Color32 = egui::Color32::from_rgb(255, 198, 100);
-// const COL_HUB_CORE: egui::Color32 = egui::Color32::from_rgb(255, 226, 168);
-// const COL_NEEDLE_TIP: egui::Color32 = egui::Color32::from_rgb(255, 108, 128);
-const COL_CIRCLE: egui::Color32 = egui::Color32::from_rgb(54, 50, 116);
-const COL_CIRCLE_HOVER: egui::Color32 = egui::Color32::from_rgb(112, 100, 240);
-const COL_STROKE: egui::Color32 = egui::Color32::from_rgb(126, 118, 216);
-const COL_STROKE_HOVER: egui::Color32 = egui::Color32::from_rgb(230, 226, 255);
-const COL_MUTED: egui::Color32 = egui::Color32::from_rgb(170, 166, 212);
-const COL_ARC: egui::Color32 = egui::Color32::from_rgb(152, 144, 234);
 
 #[derive(Deserialize, Serialize, Clone, Default)]
 struct AppEntry {
@@ -55,6 +44,9 @@ struct AppEntry {
 fn default_anim_speed() -> f32 {
     0.25
 }
+fn default_accent() -> String {
+    "#7064F0".into()
+}
 
 #[derive(Deserialize, Serialize)]
 struct AppConfig {
@@ -62,11 +54,13 @@ struct AppConfig {
     apps: Vec<AppEntry>,
     #[serde(default = "default_anim_speed")]
     anim_speed: f32,
+    #[serde(default = "default_accent")]
+    accent: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { apps: Vec::new(), anim_speed: default_anim_speed() }
+        Self { apps: Vec::new(), anim_speed: default_anim_speed(), accent: default_accent() }
     }
 }
 
@@ -102,6 +96,8 @@ struct SnapApp {
     tray_settings_id: MenuId,
     tray_quit_id: MenuId,
     autostart: bool,
+    color_input: String,
+    win_icons: Vec<HICON>,
 }
 
 // ---------- скрытое хранилище (реестр) ----------
@@ -286,91 +282,62 @@ fn load_config() -> AppConfig {
 
 // ---------- оформление / утилиты ----------
 
-fn apply_theme(ctx: &egui::Context) {
+fn apply_theme(ctx: &egui::Context, acc: egui::Color32) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = egui::Color32::from_rgb(15, 15, 23);
-    v.window_fill = egui::Color32::from_rgb(20, 20, 30);
-    v.extreme_bg_color = egui::Color32::from_rgb(26, 26, 40);
-    v.faint_bg_color = egui::Color32::from_rgb(22, 22, 34);
-    v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 28, 44);
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(38, 38, 60);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 56, 96);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(96, 86, 220);
-    v.widgets.open.bg_fill = egui::Color32::from_rgb(48, 46, 78);
-    v.selection.bg_fill = egui::Color32::from_rgb(96, 86, 220);
-    v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 195, 255));
-    v.hyperlink_color = egui::Color32::from_rgb(150, 140, 255);
+    v.panel_fill = lerp_color(egui::Color32::from_rgb(12, 12, 16), acc, 0.05);
+    v.window_fill = lerp_color(egui::Color32::from_rgb(16, 16, 22), acc, 0.06);
+    v.extreme_bg_color = lerp_color(egui::Color32::from_rgb(20, 20, 28), acc, 0.08);
+    v.faint_bg_color = lerp_color(egui::Color32::from_rgb(18, 18, 26), acc, 0.06);
+    v.widgets.noninteractive.bg_fill = lerp_color(egui::Color32::from_rgb(22, 22, 32), acc, 0.08);
+    v.widgets.inactive.bg_fill = darken(acc, 0.72);
+    v.widgets.hovered.bg_fill = darken(acc, 0.50);
+    v.widgets.active.bg_fill = acc;
+    v.widgets.open.bg_fill = darken(acc, 0.60);
+    v.selection.bg_fill = acc;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, lighten(acc, 0.6));
+    v.hyperlink_color = lighten(acc, 0.3);
     v.warn_fg_color = egui::Color32::from_rgb(255, 190, 90);
     v.error_fg_color = egui::Color32::from_rgb(255, 110, 120);
     ctx.set_visuals(v);
 }
 
-fn icon_rgba(size: u32) -> Vec<u8> {
+fn icon_rgba(size: u32, acc: egui::Color32) -> Vec<u8> {
+    let circle = [acc.r(), acc.g(), acc.b(), 255];
+    let n = lighten(acc, 0.45);
+    let needle = [n.r(), n.g(), n.b(), 255];
+    let c = lighten(acc, 0.75);
+    let core = [c.r(), c.g(), c.b(), 255];
     let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let c = size as f32 / 2.0;
+    let ctr = size as f32 / 2.0;
     let k = size as f32 / 32.0;
     let needles = [-0.6_f32, 0.0, 0.6];
     for y in 0..size {
         for x in 0..size {
-            let dx = x as f32 - c + 0.5;
-            let dy = y as f32 - c + 0.5;
+            let dx = x as f32 - ctr + 0.5;
+            let dy = y as f32 - ctr + 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = ((y * size + x) * 4) as usize;
             if dist < 13.0 * k {
-                rgba[idx..idx + 4].copy_from_slice(&[96, 86, 220, 255]);
+                rgba[idx..idx + 4].copy_from_slice(&circle);
             }
             if dist > 3.0 * k && dist < 14.5 * k {
                 let ang = dx.atan2(-dy);
                 for na in needles {
                     if (ang - na).abs() < 0.07 {
-                        rgba[idx..idx + 4].copy_from_slice(&[255, 198, 100, 255]);
+                        rgba[idx..idx + 4].copy_from_slice(&needle);
                     }
                 }
             }
             if dist < 3.0 * k {
-                rgba[idx..idx + 4].copy_from_slice(&[255, 226, 168, 255]);
+                rgba[idx..idx + 4].copy_from_slice(&core);
             }
         }
     }
     rgba
 }
 
-fn make_icon() -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).expect("icon")
-}
-
-fn set_window_icon(hwnd_ptr: *mut c_void) {
-    unsafe {
-        let hwnd = HWND(hwnd_ptr);
-        // slot 0 = ICON_SMALL (заголовок/трей), slot 1 = ICON_BIG (панель задач/Alt+Tab)
-        for (size, slot) in [(32u32, 0usize), (64u32, 1usize)] {
-            let rgba = icon_rgba(size);
-            // Win32 ждёт BGRA
-            let bgra: Vec<u8> = rgba
-                .chunks_exact(4)
-                .flat_map(|p| [p[2], p[1], p[0], p[3]])
-                .collect();
-            // монохромная AND-маска: нули => используется альфа-канал
-            let stride = ((size + 15) / 16) * 2;
-            let and_mask = vec![0u8; (stride * size) as usize];
-
-            match CreateIcon(
-                HINSTANCE::default(),
-                size as i32,
-                size as i32,
-                1,
-                32,
-                and_mask.as_ptr(),
-                bgra.as_ptr(),
-            ) {
-                Ok(hicon) if !hicon.is_invalid() => {
-                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(slot), LPARAM(hicon.0 as isize));
-                    // DestroyIcon не вызываем: окно пользуется иконкой всё время жизни
-                }
-                _ => {}
-            }
-        }
-    }
+fn make_icon(acc: egui::Color32) -> tray_icon::Icon {
+    tray_icon::Icon::from_rgba(icon_rgba(32, acc), 32, 32).expect("icon")
 }
 
 fn with_alpha(c: egui::Color32, a: u8) -> egui::Color32 {
@@ -380,6 +347,29 @@ fn with_alpha(c: egui::Color32, a: u8) -> egui::Color32 {
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     egui::Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+const DEFAULT_ACCENT: egui::Color32 = egui::Color32::from_rgb(112, 100, 240);
+
+fn parse_hex_color(input: &str) -> Option<egui::Color32> {
+    let s = input.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
+    let b = |t: &str| u8::from_str_radix(t, 16).ok();
+    match s.len() {
+        3 => Some(egui::Color32::from_rgb(b(&s[0..1])? * 17, b(&s[1..2])? * 17, b(&s[2..3])? * 17)),
+        6 => Some(egui::Color32::from_rgb(b(&s[0..2])?, b(&s[2..4])?, b(&s[4..6])?)),
+        8 => Some(egui::Color32::from_rgba_unmultiplied(b(&s[0..2])?, b(&s[2..4])?, b(&s[4..6])?, b(&s[6..8])?)),
+        _ => None,
+    }
+}
+
+fn lighten(c: egui::Color32, t: f32) -> egui::Color32 {
+    lerp_color(c, egui::Color32::WHITE, t)
+}
+fn darken(c: egui::Color32, t: f32) -> egui::Color32 {
+    lerp_color(c, egui::Color32::BLACK, t)
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -496,6 +486,8 @@ fn titlebar_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, kind: Titl
 impl SnapApp {
     fn new() -> Self {
         let config = load_config();
+        let accent = parse_hex_color(&config.accent).unwrap_or(DEFAULT_ACCENT);
+        let color_input = config.accent.clone();
         let autostart = autostart_enabled();
         if autostart {
             let _ = set_autostart(true); // exe мог переехать — обновляем путь
@@ -517,7 +509,7 @@ impl SnapApp {
         let _ = menu.append(&quit_item);
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_icon(make_icon())
+            .with_icon(make_icon(accent))
             .with_tooltip("The Snap")
             .build()
             .expect("Не удалось создать трей-иконку");
@@ -540,6 +532,8 @@ impl SnapApp {
             tray_settings_id,
             tray_quit_id,
             autostart,
+            color_input,
+            win_icons: Vec::new(),
         }
     }
 
@@ -556,6 +550,45 @@ impl SnapApp {
                 eprintln!("Не удалось запустить {}: {}", app.name, e);
             }
         }
+    }
+
+    fn accent_color(&self) -> egui::Color32 {
+    parse_hex_color(&self.config.accent).unwrap_or(DEFAULT_ACCENT)
+}
+
+    fn set_window_icon(&mut self, hwnd_ptr: *mut c_void, acc: egui::Color32) {
+        unsafe {
+            let hwnd = HWND(hwnd_ptr);
+            let mut fresh = Vec::new();
+            for (size, slot) in [(32u32, 0usize), (64u32, 1usize)] {
+                let rgba = icon_rgba(size, acc);
+                let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+                let stride = ((size + 15) / 16) * 2;
+                let and_mask = vec![0u8; (stride * size) as usize];
+                if let Ok(hicon) = CreateIcon(
+                    HINSTANCE::default(), size as i32, size as i32, 1, 32,
+                    and_mask.as_ptr(), bgra.as_ptr(),
+                ) {
+                    if !hicon.is_invalid() {
+                        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(slot), LPARAM(hicon.0 as isize));
+                        fresh.push(hicon);
+                    }
+                }
+            }
+            for old in self.win_icons.drain(..) {
+                let _ = DestroyIcon(old);
+            }
+            self.win_icons = fresh;
+        }
+    }
+
+    fn refresh_icons(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
+        let acc = self.accent_color();
+        if let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba(32, acc), 32, 32) {
+            let _ = self._tray.set_icon(Some(icon));
+        }
+        let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
+        self.set_window_icon(ptr, acc);
     }
 
     fn toggle_maximize(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
@@ -598,7 +631,8 @@ impl SnapApp {
         set_borderless(ptr);
         set_window_topmost(ptr, false);
         set_taskbar_visible(ptr, true);
-        set_window_icon(ptr);
+        let acc = self.accent_color();
+        self.set_window_icon(ptr, acc);
     }
 
     fn exit_settings(&mut self, glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend) {
@@ -626,10 +660,11 @@ impl EguiOverlay for SnapApp {
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
             set_taskbar_visible(ptr, false);
-            set_window_icon(ptr);
-            apply_theme(egui_context);
+            let acc = self.accent_color();
+            self.set_window_icon(ptr, acc);
             self.window_initialized = true;
         }
+        apply_theme(egui_context, self.accent_color());
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.tray_quit_id {
@@ -670,6 +705,7 @@ impl EguiOverlay for SnapApp {
 }
 
 impl SnapApp {
+    #[allow(non_snake_case)]
     fn draw_flower(
         &mut self,
         egui_context: &egui::Context,
@@ -681,6 +717,15 @@ impl SnapApp {
         let duration = 0.1375 / speed; // 0.55 * 0.25 — калибровка «25% = как было»
         self.anim = (self.anim + if self.visible { dt } else { -dt } / duration).clamp(0.0, 1.0);
         let p = self.anim;
+
+        let acc = self.accent_color();
+        let COL_CIRCLE = darken(acc, 0.55);
+        let COL_CIRCLE_HOVER = acc;
+        let COL_STROKE = lighten(acc, 0.12);
+        let COL_STROKE_HOVER = lighten(acc, 0.78);
+        let COL_HUB = lighten(acc, 0.55);
+        let COL_ARC = lighten(acc, 0.25);
+        let COL_MUTED = lerp_color(acc, egui::Color32::from_rgb(185, 185, 195), 0.62);
 
         if !self.visible && p <= 0.0 {
             self.selected = None;
@@ -987,6 +1032,8 @@ impl SnapApp {
 
         glfw_backend.set_passthrough(false);
         let corner = if self.settings_maximized { 0.0 } else { 10.0 };
+        let acc = self.accent_color();
+        let mut icons_dirty = false;
         let mut close_requested = false;
 
         // Собственная шапка окна.
@@ -994,7 +1041,7 @@ impl SnapApp {
             .exact_height(34.0)
             .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(24, 24, 36))
+                    .fill(lerp_color(egui::Color32::from_rgb(18, 18, 24), acc, 0.08))
                     .rounding(egui::Rounding { nw: corner, ne: corner, sw: 0.0, se: 0.0 }),
             )
             .show(egui_context, |ui| {
@@ -1046,7 +1093,7 @@ impl SnapApp {
             .exact_height(30.0)
             .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(20, 20, 30))
+                    .fill(lerp_color(egui::Color32::from_rgb(15, 15, 20), acc, 0.06))
                     .rounding(egui::Rounding { nw: 0.0, ne: 0.0, sw: corner, se: corner })
                     .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
             )
@@ -1095,6 +1142,33 @@ impl SnapApp {
             }
         });
         ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Цвет темы (HEX):");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.color_input)
+                    .desired_width(110.0)
+                    .hint_text("#7064F0")
+                    .font(egui::TextStyle::Monospace),
+            );
+            let parsed = parse_hex_color(&self.color_input);
+            let (swatch, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+            ui.painter().rect_filled(swatch, 5.0, parsed.unwrap_or(egui::Color32::from_rgb(50, 50, 60)));
+            ui.painter().rect_stroke(swatch, 5.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)));
+            if parsed.is_none() && !self.color_input.trim().is_empty() {
+                ui.label(egui::RichText::new("неверный HEX").color(egui::Color32::from_rgb(255, 110, 120)).size(12.0));
+            }
+            if resp.changed() {
+                if let Some(c) = parsed {
+                    self.config.accent = format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+                    any_changed = true;
+                    icons_dirty = true;
+                }
+            }
+        });
+        if icons_dirty {
+            self.refresh_icons(glfw_backend);
+        }
         ui.separator();
         ui.add_space(6.0);
 
@@ -1156,7 +1230,7 @@ impl SnapApp {
                 ui.horizontal(|ui| {
                     let add_btn = egui::Button::new("+  Добавить приложение")
                         .min_size(egui::vec2(185.0, 28.0))
-                        .fill(egui::Color32::from_rgb(52, 48, 96));
+                        .fill(darken(acc, 0.55));
                     if ui.add(add_btn).clicked() {
                         self.config.apps.push(AppEntry::default());
                         any_changed = true;
@@ -1191,7 +1265,7 @@ impl SnapApp {
             .rect_stroke(
                 screen.shrink(0.5),
                 corner,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 78, 160)),
+                egui::Stroke::new(1.0_f32, darken(acc, 0.35)),
             );
 
         if close_requested {
