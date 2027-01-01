@@ -661,12 +661,32 @@ impl EguiOverlay for SnapApp {
         _default_gfx_backend: &mut egui_render_three_d::ThreeDBackend,
         glfw_backend: &mut egui_window_glfw_passthrough::GlfwBackend,
     ) {
+        
         if !self.window_initialized {
             let ptr = glfw_backend.window.get_win32_window() as *mut c_void;
+
             set_taskbar_visible(ptr, false);
             self.set_window_icon(ptr, self.accent_color());
+
+            // Диагностика графического окна.
+            let (window_w, window_h) = glfw_backend.window.get_size();
+            let (fb_w, fb_h) = glfw_backend.window.get_framebuffer_size();
+            let (scale_x, scale_y) = glfw_backend.window.get_content_scale();
+            let transparent = glfw_backend.window.is_framebuffer_transparent();
+            let ppp = egui_context.pixels_per_point();
+
+            trace(&format!(
+                "GFX_DIAG: window={}x{}, framebuffer={}x{}, content_scale=({:.2},{:.2}), ppp={:.2}, transparent={}",
+                window_w, window_h,
+                fb_w, fb_h,
+                scale_x, scale_y,
+                ppp,
+                transparent
+            ));
+
             self.window_initialized = true;
         }
+
         if !self.fonts_initialized {
             setup_fonts(egui_context);
             self.fonts_initialized = true;
@@ -770,7 +790,10 @@ impl SnapApp {
         let COL_HUB = lighten(acc, 0.55);
         let COL_ARC = lighten(acc, 0.25);
         let COL_MUTED = lerp_color(acc, egui::Color32::from_rgb(190, 190, 200), 0.62);
-        let COL_PANEL = with_alpha(lerp_color(egui::Color32::from_rgb(16, 16, 24), acc, 0.12), 240);
+        let COL_PANEL = with_alpha(
+            lerp_color(egui::Color32::from_rgb(16, 16, 24), acc, 0.12),
+            240
+        );
 
         // ppp здесь = 1.0 (см. gui_run), значит логические точки == физические пиксели,
         // а ui_scale вносим вручную множителем s.
@@ -1015,15 +1038,22 @@ impl SnapApp {
     ) {
         let acc = self.accent_color();
 
-        // Размер окна: логические 760×540 × ppp (или рабочая область при maximize).
         let (wx, wy, ww, wh) = glfw_backend
             .glfw
-            .with_primary_monitor(|_, m| m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080)));
-        let desired = /*if self.settings_maximized {*/ (ww, wh);
-            // (ww, wh)
-        // } else {
-            // ((760.0 * ppp).round() as i32, (540.0 * ppp).round() as i32)
-        // };
+            .with_primary_monitor(|_, m| {
+                m.map(|m| m.get_workarea()).unwrap_or((0, 0, 1920, 1080))
+            });
+
+        let ppp = egui_context.pixels_per_point();
+
+        let desired = if self.settings_maximized {
+            (ww, wh)
+        } else {
+            (
+                (760.0 * ppp).round() as i32,
+                (540.0 * ppp).round() as i32,
+            )
+        };
         if !self.settings_initialized || self.settings_size != desired {
             if !self.settings_initialized {
                 let sx = wx + (ww - desired.0) / 2;
