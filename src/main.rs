@@ -130,6 +130,41 @@ fn apply_theme(ctx: &egui::Context, acc: egui::Color32) {
     ctx.set_visuals(v);
 }
 
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    fonts.font_data.insert(
+        "noto_sans".to_owned(),
+        egui::FontData::from_static(
+            include_bytes!("../assets/fonts/NotoSans-Regular.ttf")
+        ),
+    );
+
+    fonts.font_data.insert(
+        "noto_sans_bold".to_owned(),
+        egui::FontData::from_static(
+            include_bytes!("../assets/fonts/NotoSans-Bold.ttf")
+        ),
+    );
+
+    fonts.families
+        .get_mut(&egui::FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "noto_sans".to_owned());
+
+    fonts.families
+        .get_mut(&egui::FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "noto_sans_bold".to_owned());
+
+    fonts.families
+        .get_mut(&egui::FontFamily::Monospace)
+        .unwrap()
+        .insert(0, "noto_sans".to_owned());
+
+    ctx.set_fonts(fonts);
+}
+
 // ---------- утилиты ----------
 
 fn trace(msg: &str) {
@@ -426,6 +461,7 @@ struct SnapApp {
     tray_toggle_id: MenuId,
     tray_settings_id: MenuId,
     tray_quit_id: MenuId,
+    fonts_initialized: bool,
 }
 
 impl SnapApp {
@@ -494,6 +530,7 @@ impl SnapApp {
             tray_toggle_id,
             tray_settings_id,
             tray_quit_id,
+            fonts_initialized: false,
         }
     }
 
@@ -629,6 +666,10 @@ impl EguiOverlay for SnapApp {
             set_taskbar_visible(ptr, false);
             self.set_window_icon(ptr, self.accent_color());
             self.window_initialized = true;
+        }
+        if !self.fonts_initialized {
+            setup_fonts(egui_context);
+            self.fonts_initialized = true;
         }
 
         // Масштаб: системный DPI (квантованный) × пользовательский.
